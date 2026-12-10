@@ -1,5 +1,13 @@
 # Changelog
 
+## Changes in 0.2.24
+
+- Warn before a new EPUB upload when native ISBNs differ from the linked
+  Readwise edition, conflict, or cannot be compared. Cancel creates no upload;
+  Upload anyway rechecks the file and linked edition before continuing.
+- Keep saved-upload recovery, reading-sync links, and session acknowledgments
+  unchanged. Use Readwise's current grouping labels in upload guidance.
+
 ## Changes in 0.2.23
 
 - Add a manual Upload current EPUB action with background file transfer and

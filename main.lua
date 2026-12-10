@@ -74,6 +74,13 @@ function ReadwiseBooks:addToMainMenu(menu)
             { text_func=function() return (shared.running or shared.waiting_online) and _("Stop current sync") or _("Sync now") end,
                 callback=function() if shared.running or shared.waiting_online then self:stopSync();self:message("Stopped. No uploads are running. Pending reading is kept.") else self:startSync(true) end end },
             { text=_("Sync status"),callback=function() self:showQueue() end },
+            { text=_("Upload current EPUB"),
+                text_func=function() return (shared.epub or shared.epub_waiting) and _("Stop EPUB upload") or _("Upload current EPUB") end,
+                enabled_func=function() return shared.epub~=nil or shared.epub_waiting~=nil or (self.ui.document~=nil and not self.closed) end,
+                callback=function()
+                    if shared.epub or shared.epub_waiting then self:stopEpubUpload();self:message("EPUB upload stopped. Choose Upload current EPUB again to check saved work.")
+                    else self:uploadCurrentEpub() end
+                end },
             { text=_("Sync history"),sub_item_table_func=function() return self:historyMenu() end },
             { text=_("Retry failed items"),callback=function() self:retryFailedItems() end },
             { text=_("Resolve books"),sub_item_table_func=function() return self:bookChoices() end },
@@ -93,6 +100,92 @@ function ReadwiseBooks:addToMainMenu(menu)
             end },
         },
     }
+end
+
+function ReadwiseBooks:stopEpubUpload()
+    shared.epub_waiting=nil
+    local run=shared.epub
+    if not run then return end
+    shared.epub=nil
+    if run.pending then UIManager:unschedule(run.pending) end
+    if run.progress then UIManager:close(run.progress) end
+    if run.inflight and shared.worker then shared.worker:cancel() end
+    self:scheduleSync(.5)
+end
+
+function ReadwiseBooks:epubRequest(run,task,deadline,delay)
+    local thread=assert(coroutine.running())
+    run.pending=function()
+        run.pending=nil
+        if shared.epub~=run then return end
+        run.inflight=true
+        shared.owner:ensureWorker():run(task,function(...)
+            run.inflight=false
+            if shared.epub~=run then return end
+            local ok=coroutine.resume(thread,...)
+            if not ok then
+                shared.owner:stopEpubUpload()
+                shared.owner:message("EPUB upload stopped. Could not save or check upload state. Saved work is kept; check settings storage before retrying.")
+            end
+        end,deadline)
+    end
+    UIManager:scheduleIn(delay or .01,run.pending)
+    return coroutine.yield()
+end
+
+function ReadwiseBooks:uploadCurrentEpub(restart,expected_path)
+    if self.suspending or shared.stopping or shared.epub or shared.epub_waiting then return end
+    local path=self.ui.document and not self.closed and self.ui.document.file
+    if not path or not path:lower():match("%.epub$") then self:message("Open an EPUB file before uploading. Other formats are unsupported.");return end
+    if expected_path and path~=expected_path then self:message("The open book changed. Choose Upload current EPUB again.");return end
+    local token=self.settings:readSetting("token")
+    if not token or token=="" then self:message("Enter your Readwise access token first.");return end
+    if shared.running or shared.waiting_online or shared.testing or (shared.worker and shared.worker.busy) then
+        self:message("A sync or connection request is running. Stop it or try the EPUB upload again shortly.");return
+    end
+    local run={path=path,book_key=self.book_key}
+    shared.epub_waiting=run
+    NetworkMgr:runWhenOnline(function()
+        local owner=shared.owner
+        if shared.epub_waiting~=run then return end
+        shared.epub_waiting=nil
+        if shared.running or shared.waiting_online or shared.testing or (shared.worker and shared.worker.busy) then
+            owner:message("A sync or connection request is running. Try the EPUB upload again shortly.");return
+        end
+        if owner.suspending or not owner.ui.document or owner.ui.document.file~=path or owner.closed then
+            owner:stopEpubUpload();owner:message("The open book changed. Choose Upload current EPUB again.");return
+        end
+        shared.epub=run
+        run.progress=InfoMessage:new{text="Uploading EPUB to Readwise Books. Keep KOReader awake. Use Stop EPUB upload in the menu to interrupt; saved work is kept."}
+        UIManager:show(run.progress)
+        local thread=coroutine.create(function()
+            local Upload=require("readwisebooks_upload")
+            local engine=Upload.new(shared.state,function(method,route,body)
+                return shared.owner:epubRequest(run,function()
+                    return require("readwisebooks_http").request(token,method,route,body)
+                end,20,3.1)
+            end,function(file,record)
+                return shared.owner:epubRequest(run,function()
+                    return require("readwisebooks_http").putFile(file,record)
+                end,610)
+            end,function() shared.owner:persistSync() end,function(file)
+                return shared.owner:epubRequest(run,function() return Upload.inspect(file) end,610)
+            end)
+            local message,err,can_restart=engine:run(path,run.book_key,restart)
+            if shared.epub~=run then return end
+            local current=shared.owner
+            current:stopEpubUpload()
+            if can_restart then
+                UIManager:show(require("ui/widget/confirmbox"):new{
+                    text=err.." Start a fresh upload? The saved status will be checked again first.",
+                    ok_text="Start fresh upload",
+                    ok_callback=function() shared.owner:uploadCurrentEpub(true,path) end,
+                })
+            else current:message(message or (err or "EPUB upload could not be confirmed. Saved work is kept.")) end
+        end)
+        local ok=coroutine.resume(thread)
+        if not ok then owner:stopEpubUpload();owner:message("EPUB upload could not start. Check settings storage and plugin compatibility.") end
+    end)
 end
 
 function ReadwiseBooks:editToken()
@@ -118,6 +211,7 @@ function ReadwiseBooks:editToken()
                     self.settings:saveSetting("token",previous);self.state.auth_error=auth_error
                     self:message("Could not save the access token. Check settings storage and retry.");return
                 end
+                self:stopEpubUpload()
                 if shared.worker then shared.worker:cancel() end
                 if self.state.enabled then self:scheduleSync(.5) end
                 self.last_report = nil
@@ -135,10 +229,10 @@ function ReadwiseBooks:testConnection()
         UIManager:show(InfoMessage:new{ text = _("Enter your Readwise access token first.") })
         return
     end
-    if shared.testing then return end
+    if shared.testing or shared.epub then return end
     if shared.worker and shared.worker.busy then self:message("A sync request is running. Try the connection test again shortly.");return end
     NetworkMgr:runWhenOnline(function()
-        if shared.testing then return end
+        if shared.testing or shared.epub then return end
         if shared.worker and shared.worker.busy then return end
         shared.testing = true
         local progress = InfoMessage:new{ text = _("Testing Readwise Books connection…\n\nThis reads library metadata only. The request runs in the background.") }
@@ -269,13 +363,14 @@ end
 function ReadwiseBooks:stopSync()
     shared.stop_generation=(shared.stop_generation or 0)+1
     shared.stopping=true
+    self:stopEpubUpload()
     if shared.worker then shared.worker:cancel() end
     UIManager:unschedule(shared.tick);UIManager:unschedule(shared.page_task)
     shared.running,shared.scheduled,shared.manual,shared.stopping,shared.waiting_online=false,false,false,false,false
 end
 
 function ReadwiseBooks:scheduleSync(delay)
-    if not (self.state.enabled or shared.manual) or self.suspending or shared.stopping then return end
+    if not (self.state.enabled or shared.manual) or self.suspending or shared.stopping or shared.epub then return end
     UIManager:unschedule(shared.tick)
     shared.scheduled=true
     UIManager:scheduleIn(delay or .5,shared.tick)
@@ -356,7 +451,7 @@ function ReadwiseBooks:retryFailedItems()
 end
 
 function ReadwiseBooks:startSync(interactive,retry_parts)
-    if self.suspending or shared.stopping then return end
+    if self.suspending or shared.stopping or shared.epub then return end
     if not self.state.enabled and not interactive and not shared.manual then return end
     local token=self.settings:readSetting("token")
     if not token or token=="" then if interactive then self:message("Enter a Readwise token first.") end;return end
@@ -390,6 +485,7 @@ function ReadwiseBooks:startSync(interactive,retry_parts)
 end
 
 function ReadwiseBooks:drainStep()
+    if shared.epub then return end
     if self.suspending then self:stopSync();return end
     if not (self.state.enabled or shared.manual) then shared.running=false;return end
     if shared.step_active then return end

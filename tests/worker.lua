@@ -161,6 +161,19 @@ return function(test,equal)
         native.writeToFD=original
         drain(function() return finished end)
     end)
+    test("file transfers can use a longer worker deadline without changing normal requests",function()
+        local worker,finished=Worker.new(),false
+        worker:run(function() C.usleep(500000);return true end,function(_,message)
+            assert(message:find("timed out",1,true));finished=true
+        end,610)
+        local time=os.time
+        os.time=function() return time()+21 end
+        tick();equal(finished,false)
+        os.time=function() return time()+611 end
+        tick();os.time=time
+        equal(finished,true)
+        drain(function() return next(children)==nil end)
+    end)
     drain(function() return next(children)==nil end)
     package.loaded["ffi/util"],package.loaded["ui/uimanager"]=old_native,old_ui
 end

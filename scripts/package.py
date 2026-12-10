@@ -15,6 +15,6 @@ else:
     output = root / "dist" / f"readwisebooks-{match[1]}.zip"
 output.parent.mkdir(parents=True, exist_ok=True)
 with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-    for name in ("_meta.lua", "main.lua", "readwisebooks_http.lua", "readwisebooks_history.lua", "readwisebooks_source.lua", "readwisebooks_sync.lua", "readwisebooks_worker.lua", "readwisebooks_settings.lua", "README.md", "LICENSE"):
+    for name in ("_meta.lua", "main.lua", "readwisebooks_http.lua", "readwisebooks_history.lua", "readwisebooks_source.lua", "readwisebooks_sync.lua", "readwisebooks_worker.lua", "readwisebooks_settings.lua", "readwisebooks_upload.lua", "README.md", "LICENSE"):
         archive.write(root / name, "readwisebooks.koplugin/" + name)
 print(output)

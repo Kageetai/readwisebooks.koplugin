@@ -1,5 +1,14 @@
 # Changelog
 
+## Changes in 0.2.23
+
+- Add a manual Upload current EPUB action with background file transfer and
+  recovery through saved upload IDs. Existing reading-sync links are preserved.
+- Stream EPUB files in the background with verified TLS, bounded memory, and
+  separate upload deadlines. The Readwise token is never sent to file storage.
+- Check saved uploads before retrying and require confirmation before starting
+  a fresh upload. File uploads leave existing reading history intact.
+
 ## Changes in 0.2.22
 
 - Release ZIPs now use the lowercase name `readwisebooks-X.Y.Z.zip` and contain

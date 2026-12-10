@@ -3,6 +3,15 @@
 Reviewed 2026-11-16 against the [official Books API](https://readwise.io/books_api).
 All remote operations needed by the plan are documented.
 
+Manual EPUB upload rechecked 2026-12-07 against the upload section of the same
+API: `POST /uploads` takes filename and exact byte size; its signed URL accepts a
+binary `PUT`. `POST /uploads/complete` accepts the upload ID and is idempotent.
+`GET /uploads?ids=...` returns pending, processing, ready, or failed state and the
+resulting book ID when ready. Files are limited to 500 MB and ten starts per hour.
+Signed URLs last 30 minutes; uncompleted slots are removed after two hours.
+The plugin omits the optional shelf field, using the API default. Uploads do not
+change local reading-sync links. No merge or session reassignment endpoint is used.
+
 Attribution rechecked 2026-11-20: POST /sessions accepts optional device model,
 vendor, and type fields. Omitted timezone defaults to the Readwise profile's IANA
 timezone. Version 0.2.19 sends only KOReader's detected model when valid, omits

@@ -81,9 +81,9 @@ return function(test, equal)
         gettext = function(value) return value end,
         readwisebooks_worker={new=function()
             return {
-                run=function(worker,task,callback)
+                run=function(worker,task,callback,deadline)
                     assert(not job,"requests must not overlap")
-                    worker.busy=true;job={worker=worker,task=task,callback=callback}
+                    worker.busy=true;job={worker=worker,task=task,callback=callback,deadline=deadline}
                 end,
                 cancel=function(worker)
                     if not job then return end
@@ -664,6 +664,82 @@ return function(test, equal)
         now=now+1000;future.callback();equal(plugin.state.history_start,cutoff)
         local before=api_calls
         plugin:onResume();step();equal(api_calls,before)
+    end)
+    test("manual EPUB menu uploads in background while keeping existing sync state",function()
+        plugin:stopSync();plugin.state.enabled=false;plugin.suspending=false;plugin.closed=nil
+        local Upload=require("readwisebooks_upload")
+        local inspect,put=Upload.inspect,stubs.readwisebooks_http.putFile
+        Upload.inspect=function(path)
+            assert(in_worker);equal(path,"upload.epub")
+            return {file_name="upload.epub",size=12,digest="hash"}
+        end
+        local puts=0
+        stubs.readwisebooks_http.putFile=function(path,record)
+            assert(in_worker);equal(job,nil);equal(path,"upload.epub");equal(record.id,10)
+            puts=puts+1;return true
+        end
+        plugin.ui.document={file="upload.epub"};plugin.book_key="upload-book"
+        plugin.state.maps["upload-book"]=8
+        local acknowledgments=require("json").encode(plugin.state.acks)
+        request_handler=function(method,path)
+            if path=="/uploads" then return {results={{status="created",upload={id=10,upload_status="pending",expires_at="2099-01-01T00:00:00Z"},
+                upload_url="https://readwise-assets.s3.amazonaws.com/file",upload_headers={}}}} end
+            if method=="GET" then return {results={{id=10,upload_status="ready",book={id=99}}}} end
+            return {results={{status="processing",upload={id=10,upload_status="processing"}}}}
+        end
+        local menu={};plugin:addToMainMenu(menu)
+        local action
+        for _,item in ipairs(menu.readwisebooks.sub_item_table) do
+            if item.text=="Upload current EPUB" then action=item end
+        end
+        assert(action,"missing EPUB menu action")
+        action.callback();equal(job,nil)
+        for _=1,8 do
+            local callback=scheduled[#scheduled];callback()
+            if job then finishRequest() end
+        end
+        equal(puts,1);equal(durable.epub_uploads["upload.epub"].stage,"ready")
+        equal(plugin.state.maps["upload-book"],8)
+        equal(require("json").encode(plugin.state.acks),acknowledgments)
+        equal(plugin.state.enabled,false);assert(shown[#shown].text:find("merge",1,true))
+        action.callback()
+        for _=1,4 do scheduled[#scheduled]();if job then finishRequest() end end
+        equal(puts,1)
+        Upload.inspect,stubs.readwisebooks_http.putFile=inspect,put
+    end)
+    test("suspend cancels an EPUB waiting for Wi-Fi without creating an upload",function()
+        plugin:stopSync();plugin.ui.document={file="offline.epub"}
+        deferred_online={};online=false
+        local before=api_calls
+        plugin:uploadCurrentEpub();equal(#deferred_online,1)
+        plugin:onSuspend();online=true
+        deferred_online[1]();equal(job,nil);equal(api_calls,before)
+        deferred_online=nil;plugin:onResume()
+    end)
+    test("deferred connection tests and EPUB uploads cannot overlap when Wi-Fi returns",function()
+        plugin:stopSync();plugin.ui.document={file="offline.epub"};plugin.closed=nil
+        deferred_online={};online=false
+        plugin:testConnection();plugin:uploadCurrentEpub()
+        equal(#deferred_online,2)
+        local before=#shown
+        online=true;deferred_online[1]()
+        equal(#shown,before+1)
+        scheduled[#scheduled]();assert(job)
+        local probe=job
+        deferred_online[2]();equal(job,probe)
+        assert(shown[#shown].text:find("connection request",1,true))
+        finishRequest();equal(job,nil)
+        plugin:onSuspend();deferred_online=nil;plugin:onResume()
+    end)
+    test("a dismissed Wi-Fi prompt for an EPUB cannot block normal sync",function()
+        plugin:stopSync();plugin.ui.document={file="offline.epub"};plugin.closed=nil
+        plugin.ui.statistics=nil
+        deferred_online={};online=false
+        plugin:uploadCurrentEpub();equal(#deferred_online,1)
+        online=true;plugin.state.enabled=false
+        startLibraryRequest()
+        assert(job,"an uncalled Wi-Fi callback must not reserve the sync worker")
+        plugin:stopSync();deferred_online=nil
     end)
     os.time=old_time
     G_reader_settings=old_reader

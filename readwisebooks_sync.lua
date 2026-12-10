@@ -677,4 +677,5 @@ function Sync:step(manual)
     return false
 end
 
+Sync.normalizeISBN=isbn
 return Sync

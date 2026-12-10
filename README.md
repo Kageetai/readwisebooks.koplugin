@@ -103,7 +103,17 @@ awake; the menu changes to **Stop EPUB upload** while work is active. This actio
 works independently of Automatic uploads and does not require Reading statistics.
 It does not upload highlights or change existing reading-sync links or session
 acknowledgments. Books without a link continue through normal book resolution.
-If the upload creates a separate copy, merge it with the original in Readwise.
+Before starting a new upload for a linked book, the plugin compares all ISBNs in
+KOReader's native book metadata with the linked Readwise edition. Different,
+conflicting, or unavailable ISBNs show a warning with **Cancel** and **Upload
+anyway**. Cancel creates no upload. Approval applies only to the checked file
+and edition; both are checked again before starting. A failed linked-book lookup
+holds the upload. Existing saved uploads recover without this preflight.
+
+This reduces edition duplicates but cannot guarantee Readwise's edition matching.
+Books without a reading-sync link have no linked edition to compare. Keep native
+metadata accurate. If a separate copy is created, use **Group with another book**
+in Readwise's book details to merge it with the original.
 
 Selecting **Upload current EPUB** again checks the saved upload first. Ready
 uploads report success; processing uploads are checked without another transfer.

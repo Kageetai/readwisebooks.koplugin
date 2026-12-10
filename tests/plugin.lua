@@ -665,6 +665,39 @@ return function(test, equal)
         local before=api_calls
         plugin:onResume();step();equal(api_calls,before)
     end)
+    test("edition warning cancels safely and explicit approval rechecks before uploading",function()
+        plugin:stopSync();plugin.state.enabled=false;plugin.suspending=false;plugin.closed=nil
+        local Upload=require("readwisebooks_upload")
+        local inspect,put=Upload.inspect,stubs.readwisebooks_http.putFile
+        Upload.inspect=function() assert(in_worker);return {file_name="warning.epub",size=12,digest="hash"} end
+        stubs.readwisebooks_http.putFile=function() assert(in_worker);return true end
+        plugin.ui.document={file="warning.epub"};plugin.book_key="warning-book"
+        plugin.ui.doc_props={identifiers="isbn:9781473569270\n9781984877932"}
+        plugin.state.maps["warning-book"]=8
+        local acknowledgments=require("json").encode(plugin.state.acks)
+        local lookups,creates=0,0
+        request_handler=function(method,path)
+            if path=="/books?ids=8" then lookups=lookups+1;return {results={{id=8,status="currently_reading",product={isbn="9781984877932"}}}} end
+            if path=="/uploads" then
+                creates=creates+1;return {results={{status="created",upload={id=11,upload_status="pending",expires_at="2099-01-01T00:00:00Z"},
+                    upload_url="https://readwise-assets.s3.amazonaws.com/file",upload_headers={}}}}
+            end
+            return {results={{status="processing",upload={id=11,upload_status="ready",book={id=99}}}}}
+        end
+        local function drain() for _=1,8 do scheduled[#scheduled]();if job then finishRequest() end end end
+        plugin:uploadCurrentEpub();drain()
+        local warning=shown[#shown]
+        equal(warning.ok_text,"Upload anyway");assert(warning.text:find("9781473569270",1,true))
+        equal(creates,0);equal((durable.epub_uploads or {})["warning.epub"],nil)
+        -- Dismissing the warning has no write; a callback cannot upload a different open book.
+        plugin.ui.document.file="different.epub";warning.ok_callback();equal(job,nil);equal(creates,0)
+        plugin.ui.document.file="warning.epub";plugin:uploadCurrentEpub();drain()
+        shown[#shown].ok_callback();drain()
+        equal(lookups,3);equal(creates,1);equal(durable.epub_uploads["warning.epub"].stage,"ready")
+        equal(plugin.state.maps["warning-book"],8)
+        equal(require("json").encode(plugin.state.acks),acknowledgments)
+        Upload.inspect,stubs.readwisebooks_http.putFile=inspect,put
+    end)
     test("manual EPUB menu uploads in background while keeping existing sync state",function()
         plugin:stopSync();plugin.state.enabled=false;plugin.suspending=false;plugin.closed=nil
         local Upload=require("readwisebooks_upload")
@@ -679,9 +712,11 @@ return function(test, equal)
             puts=puts+1;return true
         end
         plugin.ui.document={file="upload.epub"};plugin.book_key="upload-book"
+        plugin.ui.doc_props={isbn="9781984877932"}
         plugin.state.maps["upload-book"]=8
         local acknowledgments=require("json").encode(plugin.state.acks)
         request_handler=function(method,path)
+            if path=="/books?ids=8" then return {results={{id=8,status="currently_reading",product={isbn="9781984877932"}}}} end
             if path=="/uploads" then return {results={{status="created",upload={id=10,upload_status="pending",expires_at="2099-01-01T00:00:00Z"},
                 upload_url="https://readwise-assets.s3.amazonaws.com/file",upload_headers={}}}} end
             if method=="GET" then return {results={{id=10,upload_status="ready",book={id=99}}}} end

@@ -40,7 +40,43 @@ function Upload.new(state,request,put,save,inspect)
     return setmetatable({state=state,request=request,put=put,save=save,inspect=inspect or Upload.inspect},Upload)
 end
 
-function Upload:run(path,bookkey,restart)
+function Upload:checkEdition(file,bookkey,props,confirmation)
+    local mapped=(self.state.maps or {})[bookkey]
+    if not mapped then return true end
+    if not id(mapped) then return nil,"The reading-sync link is invalid. Check it before uploading." end
+    local response,err=self.request("GET","/books?ids="..mapped)
+    if not response then return nil,err end
+    local books=response.results
+    if type(books)~="table" or #books~=1 or type(books[1])~="table" or books[1].id~=mapped or books[1].status=="deleted" then
+        return nil,"Could not check the linked reading-sync book. Check its link before uploading."
+    end
+    local normalize=require("readwisebooks_sync").normalizeISBN
+    local product=books[1].product
+    local remote=type(product)=="table" and normalize(product.isbn) or nil
+    local isbns,seen={},{}
+    local function add(value)
+        if type(value)~="string" then return end
+        for line in value:gmatch("[^\r\n]+") do
+            line=line:gsub("^%s*[Uu][Rr][Nn]:",""):gsub("^%s*[Ii][Ss][Bb][Nn]%s*:?%s*","")
+            local isbn=normalize(line)
+            if isbn and not seen[isbn] then seen[isbn]=true;isbns[#isbns+1]=isbn end
+        end
+    end
+    props=props or (self.state.meta or {})[bookkey] or {}
+    add(props.isbn);add(props.identifiers);table.sort(isbns)
+    if #isbns==1 and remote==isbns[1] then return true end
+    -- Approval applies only to these bytes, identifiers and linked remote edition.
+    local expected=require("json").encode({file.digest,mapped,remote or "",isbns})
+    if confirmation==expected then return true end
+    local reason=#isbns>1 and "The EPUB contains conflicting ISBNs."
+        or (#isbns==0 or not remote) and "The EPUB and linked edition ISBNs could not be compared."
+        or "The EPUB ISBN differs from the linked edition."
+    return nil,reason.."\n\nEPUB ISBNs: "..(#isbns>0 and table.concat(isbns,", ") or "unavailable")
+        .."\nLinked book ISBN: "..(remote or "unavailable")
+        .."\n\nUploading may create a separate edition in Readwise Books. Your existing reading-sync link and history will be kept.",expected
+end
+
+function Upload:run(path,bookkey,restart,props,confirmation)
     local file,err=self.inspect(path)
     if not file then return nil,err end
     local record=self.state.epub_uploads[path]
@@ -75,6 +111,8 @@ function Upload:run(path,bookkey,restart)
         end
     end
     if not record or not record.id then
+        local checked,message,approval=self:checkEdition(file,bookkey,props,confirmation)
+        if not checked then return nil,message,false,approval end
         -- A lost create response has no file PUT or completion, so only an empty slot can exist.
         record={file=file,stage="creating"}
         self.state.epub_uploads[path]=record;self.save()
@@ -122,7 +160,7 @@ function Upload:run(path,bookkey,restart)
         local mapped=(self.state.maps or {})[bookkey]
         local message="EPUB uploaded to Readwise Books."
         if mapped and mapped~=record.book_id then
-            message=message.." Reading sync still uses its existing book. Use Merge duplicates or Merge with another book in Readwise to merge the copies."
+            message=message.." Reading sync still uses its existing book. Use Manage duplicates or Group with another book in Readwise to merge the copies."
         end
         return message
     elseif upload.upload_status=="failed" then

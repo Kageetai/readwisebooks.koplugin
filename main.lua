@@ -133,7 +133,7 @@ function ReadwiseBooks:epubRequest(run,task,deadline,delay)
     return coroutine.yield()
 end
 
-function ReadwiseBooks:uploadCurrentEpub(restart,expected_path)
+function ReadwiseBooks:uploadCurrentEpub(restart,expected_path,edition_confirmation)
     if self.suspending or shared.stopping or shared.epub or shared.epub_waiting then return end
     local path=self.ui.document and not self.closed and self.ui.document.file
     if not path or not path:lower():match("%.epub$") then self:message("Open an EPUB file before uploading. Other formats are unsupported.");return end
@@ -143,7 +143,8 @@ function ReadwiseBooks:uploadCurrentEpub(restart,expected_path)
     if shared.running or shared.waiting_online or shared.testing or (shared.worker and shared.worker.busy) then
         self:message("A sync or connection request is running. Stop it or try the EPUB upload again shortly.");return
     end
-    local run={path=path,book_key=self.book_key}
+    local props=self.ui.doc_props or {}
+    local run={path=path,book_key=self.book_key,props={isbn=props.isbn,identifiers=props.identifiers}}
     shared.epub_waiting=run
     NetworkMgr:runWhenOnline(function()
         local owner=shared.owner
@@ -171,11 +172,17 @@ function ReadwiseBooks:uploadCurrentEpub(restart,expected_path)
             end,function() shared.owner:persistSync() end,function(file)
                 return shared.owner:epubRequest(run,function() return Upload.inspect(file) end,610)
             end)
-            local message,err,can_restart=engine:run(path,run.book_key,restart)
+            local message,err,can_restart,approval=engine:run(path,run.book_key,restart,run.props,edition_confirmation)
             if shared.epub~=run then return end
             local current=shared.owner
             current:stopEpubUpload()
-            if can_restart then
+            if approval then
+                UIManager:show(require("ui/widget/confirmbox"):new{
+                    text=err,
+                    ok_text="Upload anyway",
+                    ok_callback=function() shared.owner:uploadCurrentEpub(restart,path,approval) end,
+                })
+            elseif can_restart then
                 UIManager:show(require("ui/widget/confirmbox"):new{
                     text=err.." Start a fresh upload? The saved status will be checked again first.",
                     ok_text="Start fresh upload",

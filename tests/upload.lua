@@ -1,12 +1,17 @@
 return function(test,equal)
     local Upload=require("readwisebooks_upload")
     local function fixture(record)
-        local state={epub_uploads=record and { ["book.epub"]=record } or {},maps={book=8},acks={row=9}}
+        local state={epub_uploads=record and { ["book.epub"]=record } or {},maps={book=8},acks={row=9},meta={book={isbn="9781984877932"}}}
         local calls,saves,puts={},0,0
         local remote={id=10,upload_status="pending",file_name="book.epub",expires_at="2099-01-01T00:00:00Z"}
         local file={file_name="book.epub",size=12,digest="hash"}
         local options={}
         local engine=Upload.new(state,function(method,path,body)
+            if path=="/books?ids=8" then
+                options.lookups=(options.lookups or 0)+1
+                if options.book_error then return nil,"offline" end
+                return {results=options.books or {{id=8,status="currently_reading",product={isbn=options.isbn or "9781984877932"}}}}
+            end
             calls[#calls+1]={method,path,body}
             if options.error then return nil,"offline" end
             if method=="GET" then
@@ -31,6 +36,19 @@ return function(test,equal)
         function() return file end)
         return engine,state,calls,options,remote,file,function() return puts,saves end
     end
+    test("conflicting EPUB ISBNs stop before creating an upload, even when one matches",function()
+        local e,s,c,_,_,_,counts=fixture()
+        e.request=function(method,path)
+            c[#c+1]={method,path}
+            assert(method=="GET" and path=="/books?ids=8","must not create an upload")
+            return {results={{id=8,status="currently_reading",product={isbn="9781984877932"}}}}
+        end
+        local ok,err,restart,confirmation=e:run("book.epub","book",false,
+            {identifiers="isbn:9781473569270\n9781984877932\nuuid:1234567890"})
+        equal(ok,nil);assert(err:find("9781473569270",1,true));assert(err:find("9781984877932",1,true))
+        assert(not restart);assert(confirmation);equal(#c,1);equal(counts(),0)
+        equal(s.epub_uploads["book.epub"],nil);equal(s.maps.book,8);equal(s.acks.row,9)
+    end)
     local function saved(stage)
         return {id=10,stage=stage,file={file_name="book.epub",size=12,digest="hash"},
             upload_url="https://readwise-assets.s3.amazonaws.com/file?signature=x",
@@ -78,6 +96,58 @@ return function(test,equal)
         file.digest="different"
         local ok,err=e:run("book.epub","book")
         equal(ok,nil);assert(err:find("changed",1,true));equal(#c,0);equal(counts(),0)
+    end)
+    test("equivalent ISBN-10 and ISBN-13 identifiers upload without a warning",function()
+        local e,s,_,o=fixture()
+        assert(e:run("book.epub","book",false,{isbn="1-9848-7793-3",identifiers="urn:isbn:9781984877932\nuuid:1234567890"}))
+        equal(o.lookups,1);equal(s.epub_uploads["book.epub"].stage,"ready")
+    end)
+    test("different or unavailable ISBNs require confirmation before any upload mutation",function()
+        for _,props in ipairs{{isbn="9781473569270"},{},{isbn="9781984877930"}} do
+            local e,s,c,_,_,_,counts=fixture()
+            local ok,err,restart,confirmation=e:run("book.epub","book",false,props)
+            equal(ok,nil);assert(err);assert(not restart);assert(confirmation)
+            equal(#c,0);equal(counts(),0);equal(s.epub_uploads["book.epub"],nil)
+            assert(e:run("book.epub","book",false,props,confirmation))
+            equal(counts(),1);equal(s.maps.book,8);equal(s.acks.row,9)
+        end
+        local e,_,c,o=fixture();o.books={{id=8,status="currently_reading"}}
+        local ok,err,_,confirmation=e:run("book.epub","book")
+        equal(ok,nil);assert(err);assert(confirmation);equal(#c,0)
+    end)
+    test("an edition confirmation cannot authorize changed bytes or a changed remote edition",function()
+        local e,s,c,o,_,file,counts=fixture()
+        local props={isbn="9781473569270"}
+        local _,_,_,confirmation=e:run("book.epub","book",false,props)
+        file.digest="different"
+        local ok,_,_,again=e:run("book.epub","book",false,props,confirmation)
+        equal(ok,nil);assert(again~=confirmation);equal(counts(),0);equal(#c,0)
+        file.digest="hash";o.isbn="9780140328721"
+        ok,_,_,again=e:run("book.epub","book",false,props,confirmation)
+        equal(ok,nil);assert(again~=confirmation);equal(s.epub_uploads["book.epub"],nil)
+        o.isbn=nil;props.identifiers="9780140328721"
+        ok,_,_,again=e:run("book.epub","book",false,props,confirmation)
+        equal(ok,nil);assert(again~=confirmation)
+    end)
+    test("failed, deleted or malformed linked-book lookups never start an upload",function()
+        for _,mode in ipairs{"offline","missing","wrong","deleted"} do
+            local e,s,c,o,_,_,counts=fixture()
+            if mode=="offline" then o.book_error=true
+            elseif mode=="missing" then o.books={}
+            else o.books={{id=mode=="wrong" and 9 or 8,status=mode=="deleted" and "deleted" or "currently_reading"}} end
+            local ok,err,_,confirmation=e:run("book.epub","book")
+            equal(ok,nil);assert(err);equal(confirmation,nil);equal(#c,0);equal(counts(),0)
+            equal(s.epub_uploads["book.epub"],nil)
+        end
+    end)
+    test("saved upload recovery bypasses edition preflight and unlinked books need no comparison",function()
+        for _,stage in ipairs{"putting","completing","ready"} do
+            local e,_,_,o,remote=fixture(saved(stage));o.book_error=true
+            if stage=="ready" then remote.upload_status="ready";remote.book={id=99} end
+            assert(e:run("book.epub","book",false,{}));equal(o.lookups,nil)
+        end
+        local e,s,_,o=fixture();s.maps.book=nil
+        assert(e:run("book.epub","book",false,{}));equal(o.lookups,nil)
     end)
     test("failed lookups and missing uploads after completion never authorize a fresh create",function()
         for _,mode in ipairs{"error","missing"} do

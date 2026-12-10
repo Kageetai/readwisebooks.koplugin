@@ -1,5 +1,13 @@
 # Changelog
 
+## Changes in 0.2.25
+
+- Read ISBNs from KOReader's native document metadata instead of its filtered
+  display properties. Upload warnings now show actual EPUB ISBNs and detect
+  edition mismatches correctly. Current-book sync metadata uses the same source.
+- Keep cancellation, saved-upload recovery, and existing reading-sync links
+  unchanged. Add regression coverage matching KOReader's metadata layout.
+
 ## Changes in 0.2.24
 
 - Warn before a new EPUB upload when native ISBNs differ from the linked

@@ -8,7 +8,7 @@ Worker.__index=Worker
 
 function Worker.new() return setmetatable({busy=false},Worker) end
 
-function Worker:run(task,callback)
+function Worker:run(task,callback,deadline)
     assert(not self.busy,"Readwise request already running")
     self.busy=true
     local chunks,size,started,active={},0,os.time(),true
@@ -58,7 +58,7 @@ function Worker:run(task,callback)
             local ok,result=pcall(JSON.decode,table.concat(chunks))
             if not ok or type(result)~="table" then finish(nil,"Background request ended without a valid response. Retry sync.");return end
             finish(result.result,result.error,result.status,result.retry)
-        elseif os.time()-started>=20 then
+        elseif os.time()-started>=(deadline or 20) then
             finish(nil,"Background request timed out. Check Wi-Fi and retry.",nil,nil,true)
         else
             -- Drain flowing responses faster so a full pipe doesn't stall the worker.

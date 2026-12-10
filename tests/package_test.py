@@ -23,6 +23,7 @@ class PackageTest(unittest.TestCase):
                     "readwisebooks.koplugin/readwisebooks_sync.lua",
                     "readwisebooks.koplugin/readwisebooks_worker.lua",
                     "readwisebooks.koplugin/readwisebooks_settings.lua",
+                    "readwisebooks.koplugin/readwisebooks_upload.lua",
                     "readwisebooks.koplugin/README.md",
                     "readwisebooks.koplugin/LICENSE",
                 })

@@ -5,7 +5,7 @@ return function(test, equal)
     function socketutil:set_timeout(block, total)
         self.block_timeout, self.total_timeout = block, total
     end
-    local modules = { "ssl.https", "socket.http", "socketutil", "ltn12" }
+    local modules = { "ssl.https", "socket.http", "socketutil", "ltn12", "ffi/sha2" }
     local saved = {}
     for _, name in ipairs(modules) do saved[name] = package.loaded[name] end
     package.loaded["ssl.https"] = {
@@ -191,5 +191,79 @@ return function(test, equal)
         equal(HTTP.request("fixture-token", "GET", "https://attacker.example/books"), nil)
         equal(sent, false)
     end)
+    test("upload API routes accept their response shapes without allowing other methods",function()
+        names={"readwise.io"}
+        handler=function(request)
+            equal(request.headers.Authorization,"Token fixture-token")
+            request.sink('{"results":[{"status":"processing","upload":{"id":10}}]}')
+            return 1,200,{["content-type"]="application/json"}
+        end
+        assert(HTTP.request("fixture-token","POST","/uploads/complete",{items={{id=10}}}))
+        handler=function(request)
+            request.sink('{"results":[],"next":null}')
+            return 1,200,{["content-type"]="application/json"}
+        end
+        assert(HTTP.request("fixture-token","GET","/uploads?ids=10"))
+        handler=function() error("must not send") end
+        for _,method in ipairs{"GET","PATCH","DELETE"} do
+            equal(HTTP.request("fixture-token",method,"/uploads/complete"),nil)
+        end
+        equal(HTTP.request("fixture-token","PATCH","/uploads"),nil)
+    end)
+    package.loaded["ffi/sha2"]={sha256=function()
+        local chunks={}
+        return function(chunk) if chunk then chunks[#chunks+1]=chunk else return "hash:"..table.concat(chunks) end end
+    end}
+    local path=os.tmpname()..".epub"
+    local bytes=string.rep("ebook",30000)
+    local file=assert(io.open(path,"wb"));file:write(bytes);file:close()
+    local record={upload_url="https://readwise-assets.s3.amazonaws.com/private/book?signature=secret",
+        upload_headers={["Content-Type"]="application/epub+zip",["Content-Length"]=tostring(#bytes)},
+        file={size=#bytes,digest="hash:"..bytes}}
+    test("file PUT streams bounded chunks without the Readwise token and verifies storage TLS",function()
+        names={"*.s3.amazonaws.com"}
+        handler=function(request)
+            equal(request.url,record.upload_url);equal(request.method,"PUT");equal(request.redirect,false)
+            equal(request.headers.Authorization,nil);equal(request.headers.Accept,nil)
+            equal(request.headers["Content-Length"],tostring(#bytes))
+            assert(request.create():connect("readwise-assets.s3.amazonaws.com",443))
+            equal(socketutil.total_timeout,600)
+            local chunks={}
+            while true do
+                local chunk,err=request.source();assert(not err)
+                if not chunk then break end
+                assert(#chunk<=65536);chunks[#chunks+1]=chunk
+            end
+            equal(table.concat(chunks),bytes)
+            return 1,200,{}
+        end
+        equal(HTTP.putFile(path,record),true)
+        equal(socketutil.total_timeout,-1)
+    end)
+    test("storage redirects, proxying, invalid headers and alternate hosts are rejected",function()
+        handler=function() error("must not send") end
+        local original=record.upload_url
+        for _,url in ipairs{"http://readwise-assets.s3.amazonaws.com/file","https://evil.example/file",original.."\r\nheader:x","https://readwise-assets.s3.amazonaws.com@evil.example/file"} do
+            record.upload_url=url;equal(HTTP.putFile(path,record),nil)
+        end
+        record.upload_url=original
+        record.upload_headers.Authorization="Token secret"
+        equal(HTTP.putFile(path,record),nil);record.upload_headers.Authorization=nil
+        package.loaded["socket.http"].PROXY="http://proxy"
+        equal(HTTP.putFile(path,record),nil);package.loaded["socket.http"].PROXY=nil
+        handler=function() return 1,302,{} end
+        equal(HTTP.putFile(path,record),nil)
+    end)
+    test("file PUT detects same-size content changes and sanitizes network errors",function()
+        record.file.digest="old hash"
+        handler=function(request) while request.source() do end;return 1,200,{} end
+        local ok,err=HTTP.putFile(path,record)
+        equal(ok,nil);assert(err:find("changed",1,true))
+        record.file.digest="hash:"..bytes
+        handler=function() error(record.upload_url) end
+        ok,err=HTTP.putFile(path,record)
+        equal(ok,nil);assert(not err:find("secret",1,true));equal(socketutil.total_timeout,-1)
+    end)
+    os.remove(path)
     for _, name in ipairs(modules) do package.loaded[name] = saved[name] end
 end

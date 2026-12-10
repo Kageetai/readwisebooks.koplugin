@@ -91,6 +91,40 @@ publishing. After publishing, check the release download while signed out.
 Manual sync works with Automatic uploads off. Enable **Automatic uploads** if you
 want future uploads triggered by KOReader activity.
 
+## Upload the current EPUB
+
+With an EPUB open, choose **Readwise Books > Upload current EPUB** to send the
+file to Readwise Books. The saved token is reused. Files must be DRM-free EPUBs,
+between 1 byte and 500 MB. The Books API allows 10 upload starts per hour.
+Uploaded EPUBs also appear in Readwise Reader.
+
+The file is hashed and streamed in the background. Keep KOReader running and
+awake; the menu changes to **Stop EPUB upload** while work is active. This action
+works independently of Automatic uploads and does not require Reading statistics.
+It does not upload highlights or change existing reading-sync links or session
+acknowledgments. Books without a link continue through normal book resolution.
+If the upload creates a separate copy, merge it with the original in Readwise.
+
+Selecting **Upload current EPUB** again checks the saved upload first. Ready
+uploads report success; processing uploads are checked without another transfer.
+An interrupted transfer can resend the same bytes to the same uncompleted upload
+slot. An uncertain completion is checked and completed using its original ID.
+There is no automatic retry after interruption and no resume from a byte offset.
+Fresh uploads require confirmation after a confirmed failure or safely abandoned
+slot. Uncertain results stay held. Changed files cannot reuse saved uploads.
+
+Upload records, including temporary signed URLs, are saved in
+`settings/readwisebooks.lua`. Keep this file: deleting records can allow duplicate
+file uploads. The signed destination currently supported is Readwise's documented
+`readwise-assets.s3.amazonaws.com` host. Transfers verify TLS, reject redirects and
+proxies, and send no Readwise token to storage. File transfers have a ten-minute
+request budget; normal sync requests retain their shorter limits.
+
+Manual EPUB upload was verified on a BOOX Palma 2 on 2026-12-10: the upload
+reached ready state, appeared in Reader, matched the existing Books entry, and
+preserved the reading-sync link. Interrupted-transfer and cross-device progress
+behavior still need live validation.
+
 ## Sync behavior
 
 Manual and automatic sync cover all included books within the selected history

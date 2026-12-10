@@ -7,14 +7,15 @@ local ltn12 = require("ltn12")
 local HTTP = {}
 local HOST = "readwise.io"
 
-local function verifiedConnection()
+local function verifiedConnection(expected_host)
+    return function()
     local connection = https.tcp{
         verify = "peer",
         cafile = "data/ca-bundle.crt",
     }()
     local connect = connection.connect
     function connection:connect(host, port)
-        if host ~= HOST then return nil, "Unexpected TLS host" end
+        if host ~= expected_host then return nil, "Unexpected TLS host" end
         local ok, err = connect(self, host, port)
         if not ok then return nil, err end
         -- Stable KOReader's LuaSec checks trust but does not check the hostname.
@@ -22,12 +23,13 @@ local function verifiedConnection()
         local san = certificate and (certificate:extensions() or {})["2.5.29.17"]
         for _, name in ipairs(san and san.dNSName or {}) do
             name = name:lower()
-            if name == HOST then return 1 end
+            if name == expected_host or (expected_host=="readwise-assets.s3.amazonaws.com" and name=="*.s3.amazonaws.com") then return 1 end
         end
         self:close()
         return nil, "TLS certificate hostname mismatch"
     end
     return connection
+    end
 end
 
 function HTTP.request(token, method, path, payload)
@@ -37,12 +39,12 @@ function HTTP.request(token, method, path, payload)
     if http.PROXY then return nil, "HTTPS proxy is unsupported. Disable KOReader's HTTP proxy for this test." end
     local base = "https://readwise.io/books/api/v1"
     if path:sub(1, #base + 1) == base .. "/" then path = path:sub(#base + 1) end
-    if not path:match("^/books[?]?") and not path:match("^/sessions[?]?") then
-        return nil, "Invalid Readwise API path."
-    end
     local route = path:match("^([^?]+)")
-    if (route ~= "/books" and route ~= "/sessions") or path:find("[%s%c#]")
-        or (method ~= "GET" and method ~= "POST" and method ~= "PATCH" and not (method=="DELETE" and route=="/sessions")) then
+    local allowed=(route=="/books" or route=="/sessions")
+        and (method=="GET" or method=="POST" or method=="PATCH" or (method=="DELETE" and route=="/sessions"))
+        or route=="/uploads" and (method=="GET" or method=="POST")
+        or route=="/uploads/complete" and method=="POST"
+    if not allowed or path:find("[%s%c#]") then
         return nil, "Invalid Readwise API request."
     end
     local headers = {
@@ -77,7 +79,7 @@ function HTTP.request(token, method, path, payload)
         source = body and ltn12.source.string(body),
         sink = sink,
         redirect = false,
-        create = verifiedConnection,
+        create = verifiedConnection(HOST),
     })
     socketutil:set_timeout(previous_block, previous_total)
     if limit_error then return nil, limit_error end
@@ -100,6 +102,61 @@ function HTTP.request(token, method, path, payload)
         return nil, "Readwise returned an invalid Books response."
     end
     return value
+end
+
+function HTTP.putFile(path,record)
+    if http.PROXY then return nil,"HTTPS proxy is unsupported. Disable KOReader's HTTP proxy before uploading." end
+    local url,headers,fileinfo=record.upload_url,record.upload_headers,record.file
+    if type(url)~="string" or not url:match("^https://readwise%-assets%.s3%.amazonaws%.com/[^%s%c#]+$")
+        or type(headers)~="table" or type(fileinfo)~="table" or type(fileinfo.size)~="number"
+        or fileinfo.size<1 or fileinfo.size>500000000 or fileinfo.size%1~=0 or type(fileinfo.digest)~="string"
+        or headers["Content-Type"]~="application/epub+zip" or headers["Content-Length"]~=tostring(fileinfo.size) then
+        return nil,"Readwise returned an unsupported EPUB upload destination or headers."
+    end
+    for name in pairs(headers) do
+        if name~="Content-Type" and name~="Content-Length" then return nil,"Readwise returned unsupported upload headers." end
+    end
+    local file=io.open(path,"rb")
+    if not file then return nil,"Could not open the EPUB file for reading." end
+    if file:seek("end")~=fileinfo.size or not file:seek("set",0) then
+        file:close();return nil,"The EPUB file changed before transfer. Saved upload is kept."
+    end
+    local hash=require("ffi/sha2").sha256()
+    local started,total,response_size,source_error,response_error=os.time(),0,0,nil,nil
+    local function source()
+        if os.time()-started>=600 then source_error="time limit";return nil,source_error end
+        local chunk,err=file:read(math.min(65536,fileinfo.size-total+1))
+        if chunk then
+            total=total+#chunk
+            if total>fileinfo.size then source_error="changed";return nil,source_error end
+            hash(chunk)
+        elseif err or total~=fileinfo.size then source_error="read error";return nil,source_error end
+        return chunk
+    end
+    local function sink(chunk)
+        if chunk then response_size=response_size+#chunk end
+        if response_size>2*1024*1024 or os.time()-started>=600 then
+            response_error="Upload response exceeded its limit. Saved upload is kept."
+            return nil,response_error
+        end
+        return 1
+    end
+    local previous_block,previous_total=socketutil.block_timeout,socketutil.total_timeout
+    socketutil:set_timeout(10,600)
+    local ok,success,status=pcall(http.request,{
+        url=url,method="PUT",headers={ ["Content-Type"]=headers["Content-Type"],["Content-Length"]=headers["Content-Length"] },
+        source=source,sink=sink,redirect=false,create=verifiedConnection("readwise-assets.s3.amazonaws.com"),
+    })
+    socketutil:set_timeout(previous_block,previous_total)
+    local closed=file:close()
+    if response_error then return nil,response_error end
+    if source_error or not closed or total~=fileinfo.size or hash()~=fileinfo.digest then
+        return nil,"The EPUB changed or could not be read completely. Saved upload is kept; completion was not sent."
+    end
+    if not ok or not success or (tonumber(status)~=200 and tonumber(status)~=204) then
+        return nil,"EPUB transfer failed or timed out. Choose Upload current EPUB again to check the saved upload."
+    end
+    return true
 end
 
 function HTTP.probe(token)

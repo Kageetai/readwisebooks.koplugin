@@ -143,7 +143,7 @@ function ReadwiseBooks:uploadCurrentEpub(restart,expected_path,edition_confirmat
     if shared.running or shared.waiting_online or shared.testing or (shared.worker and shared.worker.busy) then
         self:message("A sync or connection request is running. Stop it or try the EPUB upload again shortly.");return
     end
-    local props=self.ui.doc_props or {}
+    local props=self.ui.doc_settings and self.ui.doc_settings:readSetting("doc_props") or {}
     local run={path=path,book_key=self.book_key,props={isbn=props.isbn,identifiers=props.identifiers}}
     shared.epub_waiting=run
     NetworkMgr:runWhenOnline(function()
@@ -540,7 +540,7 @@ function ReadwiseBooks:currentBook()
     local stats=self.ui.statistics
     if not stats or not stats.doc_md5 or not stats.data then return end
     local meta={md5=stats.doc_md5,title=stats.data.title,authors=stats.data.authors}
-    local props=self.ui.doc_props or {}
+    local props=self.ui.doc_settings and self.ui.doc_settings:readSetting("doc_props") or {}
     meta.isbn=props.isbn or (type(props.identifiers)=="string" and props.identifiers:match("[Ii][Ss][Bb][Nn]:?%s*([%dXx%-]+)"))
     local history=require("readwisebooks_history")
     return history.bookkey(meta,history.bookKeys(self.state)),meta

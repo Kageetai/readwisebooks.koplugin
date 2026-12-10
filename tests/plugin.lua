@@ -665,6 +665,17 @@ return function(test, equal)
         local before=api_calls
         plugin:onResume();step();equal(api_calls,before)
     end)
+    test("current book ISBN comes from native metadata, not filtered display properties",function()
+        local stats,settings,props=plugin.ui.statistics,plugin.ui.doc_settings,plugin.ui.doc_props
+        plugin.ui.statistics={doc_md5="native-isbn",data={title="Exhalation",authors="Ted Chiang"}}
+        plugin.ui.doc_props={title="Exhalation",authors="Ted Chiang"}
+        plugin.ui.doc_settings={readSetting=function(_,key)
+            if key=="doc_props" then return {identifiers="GOODREADS:41160292\nISBN:9781101947883"} end
+        end}
+        local _,meta=plugin:currentBook()
+        equal(meta.isbn,"9781101947883")
+        plugin.ui.statistics,plugin.ui.doc_settings,plugin.ui.doc_props=stats,settings,props
+    end)
     test("edition warning cancels safely and explicit approval rechecks before uploading",function()
         plugin:stopSync();plugin.state.enabled=false;plugin.suspending=false;plugin.closed=nil
         local Upload=require("readwisebooks_upload")
@@ -672,7 +683,10 @@ return function(test, equal)
         Upload.inspect=function() assert(in_worker);return {file_name="warning.epub",size=12,digest="hash"} end
         stubs.readwisebooks_http.putFile=function() assert(in_worker);return true end
         plugin.ui.document={file="warning.epub"};plugin.book_key="warning-book"
-        plugin.ui.doc_props={identifiers="isbn:9781473569270\n9781984877932"}
+        plugin.ui.doc_props={title="Will",authors="Will Smith"} -- KOReader filters identifiers from display props.
+        plugin.ui.doc_settings={readSetting=function(_,key)
+            if key=="doc_props" then return {identifiers="isbn:9781473569270\n9781984877932"} end
+        end}
         plugin.state.maps["warning-book"]=8
         local acknowledgments=require("json").encode(plugin.state.acks)
         local lookups,creates=0,0
@@ -712,7 +726,10 @@ return function(test, equal)
             puts=puts+1;return true
         end
         plugin.ui.document={file="upload.epub"};plugin.book_key="upload-book"
-        plugin.ui.doc_props={isbn="9781984877932"}
+        plugin.ui.doc_props={title="Book"}
+        plugin.ui.doc_settings={readSetting=function(_,key)
+            if key=="doc_props" then return {isbn="9781984877932"} end
+        end}
         plugin.state.maps["upload-book"]=8
         local acknowledgments=require("json").encode(plugin.state.acks)
         request_handler=function(method,path)

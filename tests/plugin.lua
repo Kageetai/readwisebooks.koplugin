@@ -6,6 +6,7 @@ return function(test, equal)
     local save_error,primary_missing=false,false
     local job,in_worker,request_handler
     local native_books,native_books_error={},nil
+    local sync_action
     local function listNativeBooks()
         if native_books_error then return nil,native_books_error end
         return native_books
@@ -43,6 +44,10 @@ return function(test, equal)
     local stubs = {
         util = { tableEquals = tableEquals },
         datastorage = { getSettingsDir = function() return "settings" end },
+        dispatcher = { registerAction = function(_,id,action)
+            equal(id,"readwisebooks_sync")
+            sync_action=action
+        end },
         luasettings = { open = function(_, filename) equal(filename, "settings/readwisebooks.lua"); return settings end },
         readwisebooks_settings = {
             open=function(_,filename) equal(filename,"settings/readwisebooks.lua");return settings end,
@@ -55,11 +60,17 @@ return function(test, equal)
         ["ui/widget/infomessage"] = widget(),
         ["ui/widget/inputdialog"] = widget(),
         ["ui/widget/confirmbox"] = widget(),
-        ["ui/widget/buttondialog"] = widget(),
+        ["ui/widget/buttondialog"] = {
+            new=function(_,dialog)
+                dialog.setTitle=function(self,title) self.title=title end
+                return dialog
+            end,
+            onCloseWidget=function() end,
+        },
         ["ui/widget/container/widgetcontainer"] = { extend = function(_, value) return value end },
         ["ui/uimanager"] = {
             show = function(_, value) shown[#shown + 1] = value end,
-            close = function() end,
+            close = function(_,value) if value.onCloseWidget then value:onCloseWidget() end end,
             nextTick = function(_, fn) scheduled[#scheduled + 1] = fn end,
             scheduleIn = function(_, delay,fn) scheduled[#scheduled+1]=fn end,
             unschedule = function() end,
@@ -266,11 +277,16 @@ return function(test, equal)
     end)
     test("first sync asks for history before any request and cancel keeps it unchosen",function()
         values.token="replacement-token"
-        local before=api_calls
-        plugin:startSync(true)
+        local before,lookups=api_calls,online_checks
+        assert(sync_action.general)
+        assert(plugin["on"..sync_action.event](plugin))
         local dialog=shown[#shown]
-        assert(dialog.title:find("history",1,true))
+        scheduled[#scheduled]()
+        assert(dialog.title:find("estimate pending sessions",1,true))
+        equal(dialog.buttons[1][1].text,"Future only (from now) (~0)")
+        equal(dialog.buttons[4][1].text,"Entire history (~0)")
         equal(job,nil);equal(api_calls,before)
+        equal(online_checks,lookups)
         dialog.buttons[5][1].callback()
         equal(plugin.state.history_range,nil);equal(plugin.state.enabled,false)
     end)
@@ -606,6 +622,26 @@ return function(test, equal)
         option.callback();assert(option.checked_func() and durable.auto_finished_status)
         equal(JSON.encode(plugin.state.completions),events);equal(api_calls,before)
     end)
+    test("public feed toggle defaults off and records a fresh cutoff without starting sync",function()
+        local menu={};plugin:addToMainMenu(menu)
+        local option
+        for _,item in ipairs(menu.readwisebooks.sub_item_table) do
+            if item.text=="Post future sessions to public feed" then option=item end
+        end
+        assert(option);equal(option.checked_func(),false)
+        local before,lookups=api_calls,online_checks
+        option.callback()
+        equal(option.checked_func(),true);equal(durable.public_feed_after,now)
+        local first_cutoff=now
+        option.callback()
+        equal(option.checked_func(),false);equal(durable.public_feed_after,nil)
+        now=first_cutoff+100
+        option.callback();equal(durable.public_feed_after,now)
+        option.callback()
+        save_error=true;option.callback();save_error=false
+        equal(option.checked_func(),false);equal(durable.public_feed_after,nil)
+        equal(plugin.state.enabled,false);equal(job,nil);equal(api_calls,before);equal(online_checks,lookups)
+    end)
     test("book exclusions are selectable, persisted and absent from held status",function()
         local key="md5:guide"
         native_books={{book=key,title="KOReader Quickstart Guide"}}
@@ -655,13 +691,21 @@ return function(test, equal)
     end)
     test("history menu changes stop current work, persist the cutoff and leave automatic uploads off",function()
         startLibraryRequest()
-        local future
-        for _,item in ipairs(plugin:historyMenu()) do if item.text:find("Future only",1,true) then future=item end end
-        assert(future);future.callback()
+        local menu={}
+        plugin:addToMainMenu(menu)
+        local history
+        for _,item in ipairs(menu.readwisebooks.sub_item_table) do
+            if item.text=="Sync history" then history=item;break end
+        end
+        history.callback()
+        local dialog=shown[#shown]
+        assert(job)
+        dialog.buttons[1][1].callback()
         equal(job,nil);equal(plugin.state.enabled,false)
         equal(durable.history_range,"future");equal(durable.history_start,now)
         local cutoff=now
-        now=now+1000;future.callback();equal(plugin.state.history_start,cutoff)
+        now=now+1000;history.callback();shown[#shown].buttons[1][1].callback()
+        equal(plugin.state.history_start,cutoff)
         local before=api_calls
         plugin:onResume();step();equal(api_calls,before)
     end)
@@ -792,6 +836,15 @@ return function(test, equal)
         startLibraryRequest()
         assert(job,"an uncalled Wi-Fi callback must not reserve the sync worker")
         plugin:stopSync();deferred_online=nil
+    end)
+    test("a recovered settings backup cannot turn public posting back on",function()
+        values.sync={enabled=false,public_feed_after=now}
+        primary_missing=true
+        local recovered=dofile("main.lua")
+        recovered.ui={menu={registerToMainMenu=function() end}}
+        recovered:init()
+        primary_missing=false
+        equal(recovered.state.public_feed_after,nil)
     end)
     os.time=old_time
     G_reader_settings=old_reader

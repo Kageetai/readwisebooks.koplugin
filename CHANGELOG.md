@@ -1,5 +1,12 @@
 # Changelog
 
+## Changes in 0.2.26
+
+- Show estimated pending session counts for each sync history range.
+- Add **Readwise Books: Sync now** to KOReader's bindable actions.
+- Add optional public feed posting for future reading. Posting is off by default.
+  Historical sessions and retries of private uploads stay private.
+
 ## Changes in 0.2.25
 
 - Read ISBNs from KOReader's native document metadata instead of its filtered

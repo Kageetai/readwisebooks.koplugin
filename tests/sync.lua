@@ -115,9 +115,75 @@ return function(test, equal)
     end)
     test("legacy approved retries preserve the original attribution",function()
         local e,drain,created=uncertainFixture({model="Test Reader"})
+        e.state.public_feed_after=900
         drain(true,{e.state.manifests[1].parts[1]});equal(#created,1)
         equal(created[1].device.model,"Palma 2");equal(created[1].device.vendor,"ONYX")
-        equal(created[1].timezone,"Europe/Berlin")
+        equal(created[1].timezone,"Europe/Berlin");equal(created[1].publish_to_feed,false)
+    end)
+    test("feed opt-in applies per session and keeps the cutoff second private",function()
+        local rows={row(1,1000),row(2,1100),row(3,1200)}
+        local state={maps={a=8},public_feed_after=1100}
+        local _,run,created=fixture(rows,{},state)
+        run(true)
+        equal(#created,3)
+        equal(created[1].publish_to_feed,false)
+        equal(created[2].publish_to_feed,false)
+        equal(created[3].publish_to_feed,true)
+        local _,run_default,private=fixture(rows)
+        run_default()
+        equal(#private,3)
+        for _,item in ipairs(private) do equal(item.publish_to_feed,false) end
+    end)
+    test("a split of a native span that began before feed opt-in stays private",function()
+        local _,run,created=fixture({row(1,1000,100),row(2,1200)},{},{
+            maps={a=8},public_feed_after=1020,completions={{book="a",time=1050}},
+        })
+        run(true)
+        equal(#created,3)
+        equal(created[1].publish_to_feed,false)
+        equal(created[2].publish_to_feed,false)
+        equal(created[3].publish_to_feed,true)
+    end)
+    test("retries keep private attempts private after restart and feed opt-in",function()
+        for _,reject in ipairs{false,true} do
+            local rows={row(1,1000)}
+            local saved
+            local _,run,_,_,getSaved=fixture(rows,{request=function(method,path,body)
+                if method=="POST" and path=="/sessions" then
+                    equal(body.items[1].publish_to_feed,false)
+                    local attempted=saved().manifests[1].parts[1]
+                    equal(attempted.uncertain,true)
+                    equal(attempted.publish_to_feed,false)
+                    if reject then return true,{results={{status="error"}}} end
+                    return true,nil,"response lost"
+                end
+                return false
+            end})
+            saved=getSaved
+            run()
+            local state=saved()
+            state.public_feed_after=900
+            local restored,retry,created=fixture(rows,{},state)
+            retry(true,{restored.state.manifests[1].parts[1]})
+            equal(#created,1);equal(created[1].publish_to_feed,false)
+        end
+    end)
+    test("turning off feed posting makes a pending public retry private",function()
+        local rows={row(1,1000)}
+        local _,run,_,_,saved=fixture(rows,{request=function(method,path,body)
+            if method=="POST" and path=="/sessions" then
+                equal(body.items[1].publish_to_feed,true)
+                return true,nil,"response lost"
+            end
+            return false
+        end},{maps={a=8},public_feed_after=900})
+        run(true)
+        local state=saved()
+        equal(state.manifests[1].parts[1].publish_to_feed,true)
+        state.public_feed_after=nil
+        local restored,retry,created=fixture(rows,{},state)
+        retry(true,{restored.state.manifests[1].parts[1]})
+        equal(#created,1);equal(created[1].publish_to_feed,false)
     end)
     test("matching reading from a different device stays held",function()
         local remote={id=99,book_id=8,started_at="1970-01-01T00:16:40Z",ended_at="1970-01-01T00:17:00Z",
@@ -178,6 +244,30 @@ return function(test, equal)
         e:setHistoryRange("all",40000000);equal(e.state.history_start,0)
         assert(not pcall(e.setHistoryRange,e,"invalid",40000000))
         equal(e.state.history_range,"all")
+    end)
+    test("history estimates paginate and count only locally pending reading within each cutoff",function()
+        local old,acknowledged=row(1,1000),row(2,2000)
+        local first,second,excluded=row(3,3000),row(4,3025),row(5,4000,20,"b")
+        local frozen=row(6,5000)
+        local manifest=H.plan({frozen},{},30)
+        local state={acks={row2=true},excluded={b=true},manifests={manifest},
+            completions={{book="a",time=3022}},history_range="future",history_start=3000}
+        local engine,_,_,calls,saved=fixture({},{},state)
+        local source={scan=function(_,cursor)
+            if not cursor then return {old,acknowledged},nil,"next",false end
+            equal(cursor,"next")
+            return {first,second,excluded,frozen},nil,nil,true
+        end}
+        local now=6000
+        local estimate=engine:historyEstimator(source,{all=0,future=engine:historyStart("future",now),narrow=4000},now)
+        equal(estimate(),false)
+        local counts=estimate()
+        equal(counts.all,4)
+        equal(counts.future,3)
+        equal(counts.narrow,1)
+        equal(#calls,0)
+        equal(saved(),nil)
+        equal(engine.cursor,nil)
     end)
     test("history cutoff skips old source errors, creation and completion but includes its exact boundary",function()
         local a,b=row(1,1000,2000),row(2,2000,20,"b")

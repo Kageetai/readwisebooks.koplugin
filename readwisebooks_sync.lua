@@ -88,19 +88,77 @@ function Sync:historyLabel()
     return "From "..os.date("%Y-%m-%d %H:%M",self.state.history_start)
 end
 
-function Sync:setHistoryRange(mode,now)
+function Sync:historyStart(mode,now)
     local days=({future=0,["30days"]=30,["365days"]=365,all=false})[mode]
     assert(days~=nil,"Invalid history range")
-    if self.state.history_range==mode and type(self.state.history_start)=="number" then return end
+    if self.state.history_range==mode and type(self.state.history_start)=="number" then
+        return self.state.history_start
+    end
     now=now or os.time()
     assert(type(now)=="number" and now>0 and now%1==0,"Invalid history start")
+    return mode=="all" and 0 or math.max(0,now-days*86400)
+end
+
+function Sync:setHistoryRange(mode,now)
+    local start=self:historyStart(mode,now)
+    if self.state.history_range==mode and self.state.history_start==start then return end
     self.state.history_range=mode
-    self.state.history_start=mode=="all" and 0 or math.max(0,now-days*86400)
+    self.state.history_start=start
     self.source.history_start=self.state.history_start
     self.clean_scan=nil
     self.state.errors,self.choices,self.retry_uncertain={},{},{}
     self:rescan()
     self:save()
+end
+
+function Sync:planningInputs()
+    local used,boundaries={},{}
+    for key,v in pairs(self.state.acks) do used[key]=v end
+    for _,manifest in ipairs(self.state.manifests) do
+        for _,row in ipairs(manifest.rows) do used[row.key]=true end
+    end
+    for _,event in ipairs(self.state.completions) do
+        boundaries[event.book]=boundaries[event.book] or {}
+        table.insert(boundaries[event.book],event.time)
+    end
+    for book,reads in pairs(self.state.readthroughs) do
+        boundaries[book]=boundaries[book] or {}
+        for _,read in ipairs(reads) do table.insert(boundaries[book],read.start) end
+    end
+    return used,boundaries
+end
+
+function Sync:historyEstimator(source,cutoffs,now)
+    local used,boundaries=self:planningInputs()
+    local counts,cursor={},nil
+    local excluded=self.state.excluded
+    for mode,since in pairs(cutoffs) do
+        counts[mode]=0
+        for _,manifest in ipairs(self.state.manifests) do
+            for _,part in ipairs(manifest.parts) do
+                if not part.id and not excluded[part.book] and H.inRange(part.start,since) and part.finish<=now then
+                    counts[mode]=counts[mode]+1
+                end
+            end
+        end
+    end
+    return function()
+        local rows,err,next_cursor,done=source:scan(cursor)
+        if not rows then return nil,err end
+        cursor=next_cursor
+        for _,row in ipairs(rows) do
+            local acknowledged=self.state.ack_sources[row.source_key]
+            if row.identity_error or (acknowledged and acknowledged~=row.key) then row.context=true end
+        end
+        for mode,since in pairs(cutoffs) do
+            local manifest=H.plan(rows,used,self.gap or 30,boundaries,excluded,since)
+            for _,part in ipairs(manifest.parts) do
+                if part.finish<=now then counts[mode]=counts[mode]+1 end
+            end
+        end
+        if done then return counts end
+        return false
+    end
 end
 
 local function friendlyIssue(err)
@@ -408,6 +466,15 @@ function Sync:preparePart(manifest,part)
         self.state.errors[part.book]="Native reading ends in the future; check the device clock. Source retained."
         self.held[part]=true;return
     end
+    local feed_after=self.state.public_feed_after
+    if type(feed_after)=="number" and feed_after>0 and part.start>feed_after
+        and (part.publish_to_feed==true or (part.publish_to_feed==nil and not part.uncertain)) then
+        payload.publish_to_feed=true
+        for _,ref in ipairs(part.refs) do
+            -- A split of an older native span is still historical reading.
+            if rows[ref.id].start_time<=feed_after then payload.publish_to_feed=false;break end
+        end
+    end
     local sessions,lookup_error=self:sessionList(id)
     if not sessions then
         if lookup_error then self.held[part]=true;part.error=lookup_error;self.state.errors[part.book]=lookup_error end
@@ -483,8 +550,12 @@ function Sync:part(manifest,part)
         if not next_payload then break end
         parts[#parts+1],items[#items+1]=candidate,next_payload
     end
-    for _,pending in ipairs(parts) do self.retry_uncertain[pending]=nil;pending.uncertain=true end
-    -- call() durably saves every selected uncertainty marker before starting HTTP.
+    for index,pending in ipairs(parts) do
+        self.retry_uncertain[pending]=nil
+        pending.uncertain=true
+        pending.publish_to_feed=items[index].publish_to_feed
+    end
+    -- Save the uncertainty and visibility of each attempt before starting HTTP.
     local result,create_error,status=self:call("POST","/sessions",{items=items})
     local aligned=result and #result.results==#parts
     for index,pending in ipairs(parts) do
@@ -637,19 +708,8 @@ function Sync:step(manual)
                 if not linked then self.held[row.book]=true end
             end
         end
-        local used={}
-        for key,v in pairs(self.state.acks) do used[key]=v end
-        for _,manifest in ipairs(self.state.manifests) do for _,r in ipairs(manifest.rows) do used[r.key]=true end end
         for _,row in ipairs(rows) do if self.held[row.book] or blocked[row.book] then row.context=true end end
-        local boundaries={}
-        for _,event in ipairs(self.state.completions) do
-            boundaries[event.book]=boundaries[event.book] or {}
-            table.insert(boundaries[event.book],event.time)
-        end
-        for book,reads in pairs(self.state.readthroughs) do
-            boundaries[book]=boundaries[book] or {}
-            for _,read in ipairs(reads) do table.insert(boundaries[book],read.start) end
-        end
+        local used,boundaries=self:planningInputs()
         local manifest,errors=H.plan(rows,used,self.gap or 30,boundaries,self.state.excluded,self.state.history_start)
         for _,row in ipairs(rows) do if errors[row.key] then self.state.errors[row.book]=errors[row.key] end end
         if #manifest.parts>0 then

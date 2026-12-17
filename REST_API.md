@@ -25,7 +25,7 @@ their original attribution for reconciliation and approved retries.
 | Create missing books | `POST /books`: ISBN or title/author; returns book IDs |
 | Reading/finished shelf and dates | `PATCH /books`: status, start/finish timestamps; omitted fields stay unchanged |
 | Historical and new ebook spans | `POST /sessions`: timestamps, paused seconds, fractions, optional timezone/device |
-| No public feed posts | Explicit `publish_to_feed: false` |
+| Opt-in public feed for future sessions | `publish_to_feed: true` only for eligible new reading, otherwise `false` |
 | Reconcile uncertain session results | `GET /sessions`: book/time filters; returned timestamps, fractions, device, IDs |
 | Drain backlog and handle partial errors | Cursor pagination; create batches of 1–10; per-item results; rate limits and `Retry-After` |
 

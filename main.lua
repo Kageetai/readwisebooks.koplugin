@@ -1,4 +1,5 @@
 local DataStorage = require("datastorage")
+local Dispatcher = require("dispatcher")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local LuaSettings = require("readwisebooks_settings")
@@ -32,6 +33,13 @@ function ReadwiseBooks:init()
     shared.state = shared.state or shared.settings:readSetting("sync") or { enabled=false }
     self.settings,self.state,shared.owner=shared.settings,shared.state,self
     if fresh then
+        if self.state.public_feed_after then
+            -- A recovered backup may predate the user's decision to turn posting off.
+            local ok,primary=pcall(LuaSettings.readPrimary,LuaSettings,SETTINGS_FILE)
+            if not ok or type(primary.sync)~="table" or primary.sync.public_feed_after~=self.state.public_feed_after then
+                self.state.public_feed_after=nil
+            end
+        end
         -- A crashed process cannot flush its old active page; native persistence defines recovery.
         for _,event in ipairs(self.state.completions or {}) do event.wait_for_close=nil end
     end
@@ -53,8 +61,20 @@ function ReadwiseBooks:init()
         end
         shared.status_hook=true
     end
+    self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
     if self.state.enabled then self:scheduleSync(.5) end
+end
+
+function ReadwiseBooks:onDispatcherRegisterActions()
+    Dispatcher:registerAction("readwisebooks_sync", {
+        category="none",event="SyncReadwiseBooks",title=_("Readwise Books: Sync now"),general=true,
+    })
+end
+
+function ReadwiseBooks:onSyncReadwiseBooks()
+    self:startSync(true)
+    return true
 end
 
 function ReadwiseBooks:addToMainMenu(menu)
@@ -65,6 +85,10 @@ function ReadwiseBooks:addToMainMenu(menu)
         sub_item_table = {
             { text=_("Automatic uploads"),checked_func=function() return self.state.enabled end,
                 callback=function() self:toggleSync() end },
+            { text=_("Post future sessions to public feed"),
+                checked_func=function() return self.state.public_feed_after~=nil end,
+                help_text=_("Publish new reading on your public Readwise Books feed. Only sessions that start after you turn this on can be public. Historical reading and retries of private uploads stay private."),
+                callback=function() self:togglePublicFeed() end },
             { text=_("Mark new books as reading"),checked_func=function() return self.state.auto_reading_status~=false end,
                 help_text=_("On upload, move newly read books to Readwise's Currently reading shelf. Opening a book alone does not change its shelf. Finished status has its own setting."),
                 callback=function() self:toggleReadingStatus() end },
@@ -72,7 +96,7 @@ function ReadwiseBooks:addToMainMenu(menu)
                 help_text=_("On sync, send books you mark finished in KOReader to Readwise's Finished shelf, using the saved date. Off keeps dates locally. Re-enabling syncs saved dates."),
                 callback=function() self:toggleFinishedStatus() end },
             { text_func=function() return (shared.running or shared.waiting_online) and _("Stop current sync") or _("Sync now") end,
-                callback=function() if shared.running or shared.waiting_online then self:stopSync();self:message("Stopped. No uploads are running. Pending reading is kept.") else self:startSync(true) end end },
+                callback=function() if shared.running or shared.waiting_online then self:stopSync();self:message("Stopped. No uploads are running. Pending reading is kept.") else self:onSyncReadwiseBooks() end end },
             { text=_("Sync status"),callback=function() self:showQueue() end },
             { text=_("Upload current EPUB"),
                 text_func=function() return (shared.epub or shared.epub_waiting) and _("Stop EPUB upload") or _("Upload current EPUB") end,
@@ -81,7 +105,7 @@ function ReadwiseBooks:addToMainMenu(menu)
                     if shared.epub or shared.epub_waiting then self:stopEpubUpload();self:message("EPUB upload stopped. Choose Upload current EPUB again to check saved work.")
                     else self:uploadCurrentEpub() end
                 end },
-            { text=_("Sync history"),sub_item_table_func=function() return self:historyMenu() end },
+            { text=_("Sync history"),callback=function() self:showHistoryChoices() end },
             { text=_("Retry failed items"),callback=function() self:retryFailedItems() end },
             { text=_("Resolve books"),sub_item_table_func=function() return self:bookChoices() end },
             { text=_("Exclude books"),sub_item_table_func=function() return self:bookExclusions() end },
@@ -96,7 +120,7 @@ function ReadwiseBooks:addToMainMenu(menu)
                 UIManager:show(InfoMessage:new{ text = self.last_report or _("Connection has not been tested in this KOReader session.") })
             end },
             { text = _("About this build"), callback = function()
-                UIManager:show(InfoMessage:new{ text = string.format(_("Readwise Books %s\n\nOne-way sync of native reading statistics and explicit completion. Sync now uploads non-excluded books within your chosen history range, even with Automatic uploads off. Finished dates stay saved locally. Reconstructed fractions are estimates.\n\nSessions use the detected device model and your Readwise profile timezone. Check your device clock and profile timezone before importing history. No public feed posts."), self.version) })
+                UIManager:show(InfoMessage:new{ text = string.format(_("Readwise Books %s\n\nOne-way sync of native reading statistics and explicit completion. Sync now uploads non-excluded books within your chosen history range, even with Automatic uploads off. Finished dates stay saved locally. Reconstructed fractions are estimates.\n\nSessions use the detected device model and your Readwise profile timezone. Check your device clock and profile timezone before importing history. Public feed posting is off by default."), self.version) })
             end },
         },
     }
@@ -346,6 +370,21 @@ function ReadwiseBooks:toggleSync()
     else self:stopSync() end
 end
 
+function ReadwiseBooks:togglePublicFeed()
+    local enabling=self.state.public_feed_after==nil
+    self.state.public_feed_after=enabling and os.time() or nil
+    local ok=pcall(self.persistSync,self)
+    if not ok then
+        self.state.public_feed_after=nil
+        local saved_off=pcall(self.persistSync,self)
+        if saved_off then
+            self:message(_("Public feed posting is off. Could not save the requested change."))
+        else
+            self:message(_("Public feed posting is off for this run. Check settings storage before restarting KOReader."))
+        end
+    end
+end
+
 function ReadwiseBooks:toggleReadingStatus()
     self:stopSync()
     self.state.auto_reading_status=self.state.auto_reading_status==false
@@ -396,12 +435,18 @@ function ReadwiseBooks:selectHistory(mode,after)
 end
 
 function ReadwiseBooks:showHistoryChoices(after)
-    self:stopSync()
+    if shared.history_dialog then return end
+    if after then self:stopSync() end
     local generation=shared.stop_generation
-    local dialog,buttons
-    buttons={}
+    local engine=self:ensureEngine()
+    local now=os.time()
+    local cutoffs,buttons={},{}
+    local dialog,update
+    local title="Choose sync history. The start date stays fixed."
+    if self.state.history_range then title=title.." Current range ("..engine:historyLabel()..")." end
     for _,option in ipairs(HISTORY_OPTIONS) do
         local mode=option.mode
+        cutoffs[mode]=engine:historyStart(mode,now)
         buttons[#buttons+1]={{text=option.text,callback=function()
             local resume=shared.stop_generation==generation
             UIManager:close(dialog)
@@ -409,9 +454,40 @@ function ReadwiseBooks:showHistoryChoices(after)
         end}}
     end
     buttons[#buttons+1]={{text="Cancel",callback=function() UIManager:close(dialog) end}}
-    dialog=require("ui/widget/buttondialog"):new{
-        title="Choose sync history. Reading spans starting before the chosen date are skipped. The start date stays fixed.",buttons=buttons}
+    local ButtonDialog=require("ui/widget/buttondialog")
+    dialog=ButtonDialog:new{
+        title=title.." Estimating pending sessions…",
+        buttons=buttons,
+        onCloseWidget=function(widget)
+            if shared.history_dialog==widget then shared.history_dialog=nil end
+            if update then UIManager:unschedule(update) end
+            ButtonDialog.onCloseWidget(widget)
+        end,
+    }
+    shared.history_dialog=dialog
     UIManager:show(dialog)
+
+    -- Keep the preview cursor independent of the upload engine's scan.
+    local source=require("readwisebooks_source").new(engine.source.path,nil,nil,engine.source.book_keys)
+    source.excluded=self.state.excluded
+    local estimate=engine:historyEstimator(source,cutoffs,now)
+    update=function()
+        if shared.history_dialog~=dialog then return end
+        local counts
+        if shared.stop_generation==generation then
+            local ok,result=pcall(estimate)
+            if ok then counts=result end
+        end
+        if counts==false then UIManager:scheduleIn(.01,update);return end
+        if counts then
+            for index,option in ipairs(HISTORY_OPTIONS) do
+                buttons[index][1].text=string.format("%s (~%d)",option.text,counts[option.mode])
+            end
+        end
+        dialog.layout=nil
+        dialog:setTitle(title..(counts and " Counts estimate pending sessions from saved reading." or " Session estimates unavailable."))
+    end
+    UIManager:nextTick(update)
 end
 
 function ReadwiseBooks:ensureHistoryChoice(after)
@@ -425,16 +501,6 @@ function ReadwiseBooks:ensureHistoryChoice(after)
     end
     self:showHistoryChoices(after)
     return false
-end
-
-function ReadwiseBooks:historyMenu()
-    local items={{text="Sync history: "..self:ensureEngine():historyLabel(),enabled=false}}
-    for _,option in ipairs(HISTORY_OPTIONS) do
-        local mode=option.mode
-        items[#items+1]={text=option.text,checked_func=function() return self.state.history_range==mode end,
-            callback=function() self:selectHistory(mode) end}
-    end
-    return items
 end
 
 function ReadwiseBooks:retryFailedItems()

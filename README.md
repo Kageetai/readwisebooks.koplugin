@@ -3,8 +3,7 @@
 Sync your KOReader reading time and finished-book dates to
 [Readwise Books](https://readwise.io/books). Includes historical reading statistics,
 manual uploads, optional automatic uploads, and book matching by ISBN or metadata.
-Automatic uploads are **off by default**. No reading sessions are posted to your
-public feed.
+Automatic uploads and public feed posting are **off by default**.
 
 This is a community plugin, unaffiliated with Readwise or KOReader.
 See the [changelog](https://github.com/Kageetai/readwisebooks.koplugin/blob/master/CHANGELOG.md)
@@ -88,6 +87,11 @@ publishing. After publishing, check the release download while signed out.
 5. Check **Sync status** and use **Resolve books** for entries needing a match.
    Use **Exclude books** to skip titles such as the KOReader Quickstart Guide.
 
+The history picker estimates pending sessions from saved KOReader reading.
+Readwise book matching and overlap checks can change how many upload.
+To bind manual sync to a gesture, choose **Readwise Books: Sync now** under
+**General** in KOReader's action picker.
+
 Manual sync works with Automatic uploads off. Enable **Automatic uploads** if you
 want future uploads triggered by KOReader activity.
 
@@ -165,6 +169,12 @@ During-reading uploads are optional: **Upload after page changes**, `0` by defau
 counts actual page changes. After the threshold, each change restarts a ten-second
 idle delay. Manual sync and closing do not need that threshold.
 
+**Post future sessions to public feed** makes eligible sessions public in
+Readwise Books. Only sessions that start after you turn it on can be posted.
+Reading that crosses the cutoff and retries of private uploads stay private.
+Turning posting off applies to uploads that have yet to start. Existing feed
+posts stay published. Turning it back on sets a new cutoff.
+
 ## Completion and rereading
 
 Mark a book finished using KOReader's normal status controls. The plugin records
@@ -230,7 +240,7 @@ response cap. A 20-second worker deadline bounds stalls outside those budgets,
 including DNS. Each step makes at most one background network request; steps
 yield and observe endpoint rate limits. Disable KOReader's HTTP proxy.
 
-No public feed posts, highlight export, library deletion, or position pulls.
+There is no highlight or note export, library deletion, or position pull.
 The Books API is experimental. Displayed progress effects need live validation.
 Backward movements use separate sessions; the plugin does not send decreasing
 fractions within an individual session.

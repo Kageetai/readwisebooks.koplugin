@@ -28,6 +28,7 @@ end
 local ReadwiseBooks = WidgetContainer:extend{ name = "readwisebooks", is_doc_only = false }
 
 function ReadwiseBooks:init()
+    if shared.owner then shared.owner:cancelPosition() end
     local fresh=not shared.settings
     shared.settings = shared.settings or LuaSettings:open(SETTINGS_FILE)
     shared.state = shared.state or shared.settings:readSetting("sync") or { enabled=false }
@@ -83,6 +84,9 @@ function ReadwiseBooks:addToMainMenu(menu)
         id = "readwisebooks",
         new = true, -- Keep the original placement without KOReader's NEW prefix.
         sub_item_table = {
+            { text=_("Check Readwise reading position"),checked_func=function() return self.state.pull_position==true end,
+                help_text=_("When online, check the linked book on open, wake, reconnect and Sync now. Ask before jumping. Works with Automatic uploads off."),
+                callback=function() self:togglePosition() end },
             { text=_("Automatic uploads"),checked_func=function() return self.state.enabled end,
                 callback=function() self:toggleSync() end },
             { text=_("Post future sessions to public feed"),
@@ -120,7 +124,7 @@ function ReadwiseBooks:addToMainMenu(menu)
                 UIManager:show(InfoMessage:new{ text = self.last_report or _("Connection has not been tested in this KOReader session.") })
             end },
             { text = _("About this build"), callback = function()
-                UIManager:show(InfoMessage:new{ text = string.format(_("Readwise Books %s\n\nOne-way sync of native reading statistics and explicit completion. Sync now uploads non-excluded books within your chosen history range, even with Automatic uploads off. Finished dates stay saved locally. Reconstructed fractions are estimates.\n\nSessions use the detected device model and your Readwise profile timezone. Check your device clock and profile timezone before importing history. Public feed posting is off by default."), self.version) })
+                UIManager:show(InfoMessage:new{ text = string.format(_("Readwise Books %s\n\nUpload reading statistics and completion. Optionally check the open book’s position on Readwise. Sync now uploads non-excluded books within your chosen history range, even with Automatic uploads off. Finished dates stay saved locally. Reconstructed fractions are estimates.\n\nSessions use the detected device model and your Readwise profile timezone. Check your device clock and profile timezone before importing history. Public feed posting is off by default."), self.version) })
             end },
         },
     }
@@ -243,6 +247,7 @@ function ReadwiseBooks:editToken()
                     self:message("Could not save the access token. Check settings storage and retry.");return
                 end
                 self:stopEpubUpload()
+                self:cancelPosition()
                 if shared.worker then shared.worker:cancel() end
                 if self.state.enabled then self:scheduleSync(.5) end
                 self.last_report = nil
@@ -406,7 +411,140 @@ function ReadwiseBooks:toggleFinishedStatus()
     if self.state.enabled then self:scheduleSync(.5) end
 end
 
+-- Position checks share the upload worker. Keep the next upload queued until
+-- the reader has chosen, so a session cannot replace the position being offered.
+local function currentPosition(ui)
+    local reader=ui.paging or ui.rolling
+    if not reader or not reader.getLastPercent then return end
+    local percent=reader:getLastPercent()
+    if type(percent)=="number" and percent>=0 and percent<=1 then return percent end
+end
+
+function ReadwiseBooks:cancelPosition()
+    local check=self.position_check
+    self.position_check=nil
+    if check and check.dialog then UIManager:close(check.dialog) end
+end
+
+function ReadwiseBooks:queuePosition()
+    local key=self.book_key
+    if not self.state.pull_position or not key or self.closed or self.suspending or self.position_check
+        or self.state.auth_error or self.state.excluded[key] or shared.epub then return end
+    local id=self.state.maps[key]
+    local token=self.settings:readSetting("token")
+    if type(id)~="number" or id<=0 or id%1~=0 or not token or token=="" then return end
+    local here=currentPosition(self.ui)
+    if here then self.position_check={key=key,id=id,here=here} end
+end
+
+function ReadwiseBooks:positionStillValid(check)
+    return self.position_check==check and shared.owner==self and not self.closed and not self.suspending
+        and self.state.pull_position and self.book_key==check.key and self.state.maps[check.key]==check.id
+        and not self.state.excluded[check.key] and currentPosition(self.ui)==check.here
+end
+
+function ReadwiseBooks:finishPosition(check,go)
+    if self.position_check~=check then return end
+    local valid=self:positionStillValid(check)
+    self.position_check=nil
+    if valid and check.remote then
+        local state,key=self.state,check.key
+        state.positions=state.positions or {}
+        local previous=state.positions[key]
+        state.positions[key]={id=check.id,seen=check.remote}
+        if go then
+            -- Save before navigating. Native statistics finalize the previous
+            -- page and start the destination page in the same second.
+            state.jumps=state.jumps or {}
+            local cuts=state.jumps[key] or {}
+            state.jumps[key]=cuts
+            cuts[#cuts+1]=os.time()
+        end
+        if not pcall(self.persistSync,self) then
+            state.positions[key]=previous
+            if go then table.remove(state.jumps[key]) end
+            self:message(_("Could not save the Readwise position. Stayed here. Check settings storage."))
+        elseif go then
+            local Event=require("ui/event")
+            if check.page then
+                self.ui:handleEvent(Event:new("GotoPage",check.page))
+            else
+                self.ui:handleEvent(Event:new("GotoPercent",check.remote*100))
+            end
+            -- A slow settings flush can cross a second. Use the actual
+            -- destination tuple so the tail of the old page cannot merge.
+            local stats=self.ui.statistics
+            local entries=stats and stats.page_stat and stats.page_stat[stats.curr_page]
+            local tuple=entries and entries[#entries]
+            local cuts=state.jumps[key]
+            if tuple and tuple[1]>cuts[#cuts] then
+                cuts[#cuts]=tuple[1]
+                if not pcall(self.persistSync,self) then
+                    self:message(_("Could not save the exact jump time. Check settings storage."))
+                end
+            end
+        end
+    end
+    self:scheduleSync(.1)
+end
+
+function ReadwiseBooks:offerPosition(check,book)
+    local remote=type(book)=="table" and book.progress
+    if not self:positionStillValid(check) or not remote or book.id~=check.id or book.status=="deleted"
+        or type(remote)~="number" or not (remote>=0 and remote<=1) then
+        return self:finishPosition(check)
+    end
+    local previous=self.state.positions and self.state.positions[check.key]
+    if previous and type(previous.seen)=="number" and previous.id==check.id and math.abs(previous.seen-remote)<.005 then
+        return self:finishPosition(check)
+    end
+    check.remote=remote
+    if remote<=.01 or remote>=.99 or math.abs(remote-check.here)<.02 then
+        return self:finishPosition(check)
+    end
+    local ui=self.ui
+    local pages=ui.paging and ui.paging.number_of_pages
+    if ui.rolling and ui.view and ui.view.view_mode=="page" then pages=ui.document.info.number_of_pages end
+    if pages and pages>0 then
+        -- Positions are page ends. Allow for rounding to four decimal places.
+        check.page=math.max(1,math.min(pages,math.ceil(remote*pages-pages*.00005)))
+        if check.page==(ui.paging or ui.rolling).current_page then return self:finishPosition(check) end
+    end
+    check.dialog=require("ui/widget/confirmbox"):new{
+        text=string.format(_("Readwise Books is at %.1f%%. You’re at %.1f%% here.\n\nGo to the Readwise position?"),remote*100,check.here*100),
+        ok_text=_("Go"),cancel_text=_("Stay here"),
+        ok_callback=function() self:finishPosition(check,true) end,
+        cancel_callback=function() self:finishPosition(check,false) end,
+    }
+    UIManager:show(check.dialog)
+end
+
+function ReadwiseBooks:checkPosition()
+    local check=self.position_check
+    if not self:positionStillValid(check) or not NetworkMgr:isOnline() then return self:finishPosition(check) end
+    local token=self.settings:readSetting("token")
+    self:ensureWorker():run(function()
+        return require("readwisebooks_http").request(token,"GET","/books?ids="..check.id)
+    end,function(result,err,status,retry)
+        if self.position_check~=check then return end
+        shared.next_request=os.time()+(result and 3.1 or math.max(30,retry or 0))
+        if err then self.sync_error=err end
+        self:offerPosition(check,result and result.results and result.results[1])
+    end)
+end
+
+function ReadwiseBooks:togglePosition()
+    self.state.pull_position=not self.state.pull_position
+    if not pcall(self.persistSync,self) then
+        self.state.pull_position=false
+        self:message(_("Position checks are off. Could not save settings."))
+    end
+    if self.state.pull_position then self:queuePosition() else self:cancelPosition() end
+    self:scheduleSync(.1)
+end
+
 function ReadwiseBooks:stopSync()
+    self:cancelPosition()
     shared.stop_generation=(shared.stop_generation or 0)+1
     shared.stopping=true
     self:stopEpubUpload()
@@ -416,7 +554,7 @@ function ReadwiseBooks:stopSync()
 end
 
 function ReadwiseBooks:scheduleSync(delay)
-    if not (self.state.enabled or shared.manual) or self.suspending or shared.stopping or shared.epub then return end
+    if not (self.state.enabled or shared.manual or self.position_check) or self.suspending or shared.stopping or shared.epub then return end
     UIManager:unschedule(shared.tick)
     shared.scheduled=true
     UIManager:scheduleIn(delay or .5,shared.tick)
@@ -543,7 +681,7 @@ function ReadwiseBooks:startSync(interactive,retry_parts)
         end
         return
     end
-    if interactive then shared.manual=true end
+    if interactive then shared.manual=true;self:queuePosition() end
     if shared.step_active then return end
     if not interactive and shared.last_attempt and os.time()-shared.last_attempt<25 and not shared.running then
         self:scheduleSync(25-(os.time()-shared.last_attempt));return
@@ -560,12 +698,14 @@ end
 function ReadwiseBooks:drainStep()
     if shared.epub then return end
     if self.suspending then self:stopSync();return end
-    if not (self.state.enabled or shared.manual) then shared.running=false;return end
+    if self.position_check and self.position_check.dialog then return end
+    if not (self.state.enabled or shared.manual or self.position_check) then shared.running=false;return end
     if shared.step_active then return end
     if shared.testing or (shared.worker and shared.worker.busy) then self:scheduleSync(.1);return end
-    if not shared.running then self:startSync(false);return end
-    if not self:statisticsEnabled() then self:stopSync();self.sync_error="Reading statistics are disabled; sync stopped.";return end
+    if not self.position_check and not shared.running then self:startSync(false);return end
     if shared.next_request and os.time()<shared.next_request then self:scheduleSync(shared.next_request-os.time());return end
+    if self.position_check then return self:checkPosition() end
+    if not self:statisticsEnabled() then self:stopSync();self.sync_error="Reading statistics are disabled; sync stopped.";return end
     local engine=self:ensureEngine()
     shared.step_active=true
     resumeRequest(coroutine.create(function()
@@ -643,7 +783,13 @@ function ReadwiseBooks:captureStatus(file,status)
 end
 
 function ReadwiseBooks:onReaderReady()
-    UIManager:nextTick(function() self:attachBook();if self.state.enabled then self:startSync(false) end end)
+    UIManager:nextTick(function()
+        if self.closed or shared.owner~=self then return end
+        self:attachBook()
+        self:queuePosition()
+        if self.position_check then self:scheduleSync(.5)
+        elseif self.state.enabled then self:startSync(false) end
+    end)
 end
 function ReadwiseBooks:onPageUpdate(page)
     if not page or page==self.last_page then return end
@@ -663,13 +809,17 @@ function ReadwiseBooks:onPageUpdate(page)
     end
     self.last_page=page
 end
-function ReadwiseBooks:onNetworkConnected() self:scheduleSync(.5) end
+function ReadwiseBooks:onNetworkConnected()
+    self:queuePosition()
+    self:scheduleSync(.5)
+end
 function ReadwiseBooks:onNetworkDisconnecting()
     self:flushStatistics()
     self:stopSync()
 end
 function ReadwiseBooks:onResume()
     self.suspending=false
+    self:queuePosition()
     self:scheduleSync(1)
 end
 function ReadwiseBooks:onSuspend()
@@ -688,6 +838,7 @@ function ReadwiseBooks:onCloseDocument()
     local recording=self:statisticsEnabled()
     local book=self.book_key
     self.closed=true
+    self:cancelPosition()
     UIManager:unschedule(shared.page_task)
     -- Native close finalizes its active page; deferred work runs after that handler.
     UIManager:nextTick(function()

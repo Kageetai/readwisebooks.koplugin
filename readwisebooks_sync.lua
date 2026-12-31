@@ -125,6 +125,11 @@ function Sync:planningInputs()
         boundaries[book]=boundaries[book] or {}
         for _,read in ipairs(reads) do table.insert(boundaries[book],read.start) end
     end
+    -- Navigation splits sessions without starting a reread or changing shelf dates.
+    for book,jumps in pairs(self.state.jumps or {}) do
+        boundaries[book]=boundaries[book] or {}
+        for _,time in ipairs(jumps) do table.insert(boundaries[book],time) end
+    end
     return used,boundaries
 end
 
@@ -563,6 +568,11 @@ function Sync:part(manifest,part)
         if type(item)=="table" and type(item.session_id)=="number" and (item.status=="created" or item.status=="existing") then
             pending.id,pending.uncertain,pending.error=item.session_id,nil,nil
             self:markReadingSynced(pending)
+            -- Ignore the position echoed by our own latest upload on wake.
+            if self.state.pull_position and item.status=="created" then
+                self.state.positions=self.state.positions or {}
+                self.state.positions[pending.book]={id=items[index].book_id,seen=items[index].percent_at_end}
+            end
             local remote={}
             for k,v in pairs(items[index]) do remote[k]=v end
             remote.id=item.session_id;sessions[#sessions+1]=remote

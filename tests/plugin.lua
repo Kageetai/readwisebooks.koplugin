@@ -60,6 +60,7 @@ return function(test, equal)
         ["ui/widget/infomessage"] = widget(),
         ["ui/widget/inputdialog"] = widget(),
         ["ui/widget/confirmbox"] = widget(),
+        ["ui/event"] = {new=function(_,name,target) return {name=name,target=target} end},
         ["ui/widget/buttondialog"] = {
             new=function(_,dialog)
                 dialog.setTitle=function(self,title) self.title=title end
@@ -836,6 +837,176 @@ return function(test, equal)
         startLibraryRequest()
         assert(job,"an uncalled Wi-Fi callback must not reserve the sync worker")
         plugin:stopSync();deferred_online=nil
+    end)
+    local function positionFixture()
+        plugin:stopSync()
+        plugin.state.enabled=false
+        plugin.closed,plugin.suspending=false,false
+        plugin.state.auth_error=nil
+        plugin.state.pull_position=nil
+        plugin.book_key="position-book"
+        plugin.state.maps[plugin.book_key]=37
+        plugin.state.excluded[plugin.book_key]=nil
+        plugin.state.positions=nil
+        plugin.state.jumps=nil
+        values.token="position-token"
+        online=true
+        local reader={current_page=10,number_of_pages=100}
+        function reader:getLastPercent() return self.current_page/self.number_of_pages end
+        plugin.ui.paging=reader
+        plugin.ui.rolling=nil
+        plugin.ui.document={file="position.epub"}
+        plugin.ui.statistics=nil
+        local events={}
+        plugin.ui.handleEvent=function(_,event) events[#events+1]=event end
+        request_handler=function(method,path)
+            assert(method=="GET" and path=="/books?ids=37")
+            return {results={{id=37,progress=.7}}}
+        end
+        return events
+    end
+    test("position checks default off and run independently of uploads for linked books",function()
+        local events=positionFixture()
+        local menu={};plugin:addToMainMenu(menu)
+        local option
+        for _,item in ipairs(menu.readwisebooks.sub_item_table) do
+            if item.text=="Check Readwise reading position" then option=item end
+        end
+        assert(option);equal(option.checked_func(),false)
+        plugin:onResume();step();equal(job,nil)
+        option.callback();equal(durable.pull_position,true)
+        local before=#shown
+        step();assert(job);finishRequest()
+        equal(#shown,before+1)
+        local prompt=shown[#shown]
+        assert(prompt.text:find("70.0%",1,true) and prompt.text:find("10.0%",1,true))
+        step();equal(job,nil)
+        prompt.cancel_callback()
+        equal(#events,0);equal(durable.jumps,nil)
+        plugin:onNetworkConnected();step();finishRequest()
+        equal(#shown,before+1)
+        option.callback();equal(option.checked_func(),false)
+        plugin:onResume();step();equal(job,nil)
+    end)
+    test("accepted jumps survive restart and exclude skipped pages from both session payloads",function()
+        local events=positionFixture()
+        plugin:togglePosition();step();finishRequest()
+        local start=now
+        shown[#shown].ok_callback()
+        equal(#events,1);equal(events[1].name,"GotoPage");equal(events[1].target,70)
+        local key=plugin.book_key
+        equal(durable.jumps[key][1],start)
+        plugin:togglePosition()
+        local restored=require("readwisebooks_sync").new(durable,{},function() error("unexpected HTTP") end,function() end)
+        local used,boundaries=restored:planningInputs()
+        local rows={
+            {rowid=1,key="before",book=key,start_time=start-60,duration=60,page=10,total_pages=100},
+            {rowid=2,key="after",book=key,start_time=start,duration=60,page=70,total_pages=100},
+        }
+        local history=require("readwisebooks_history")
+        local manifest=history.plan(rows,used,30,boundaries)
+        equal(#manifest.parts,2)
+        local first=assert(history.payload(manifest.parts[1],rows,37))
+        local last=assert(history.payload(manifest.parts[2],rows,37))
+        equal(first.percent_at_end,.10);equal(last.percent_at_start,.69)
+        equal(first.paused_seconds+last.paused_seconds,0)
+        equal(restored.state.readthroughs[key],nil)
+    end)
+    test("scroll mode jumps backward only after approval",function()
+        local events=positionFixture()
+        plugin.ui.rolling=plugin.ui.paging;plugin.ui.paging=nil
+        plugin.ui.rolling.number_of_pages=nil
+        plugin.ui.rolling.getLastPercent=function() return .88 end
+        plugin.ui.view={view_mode="scroll"}
+        plugin:togglePosition();step();finishRequest()
+        equal(#events,0);shown[#shown].ok_callback()
+        equal(events[1].name,"GotoPercent");equal(events[1].target,70)
+    end)
+    test("offline, excluded and unlinked books cannot initiate position requests",function()
+        positionFixture()
+        online=false;plugin:togglePosition();step();equal(job,nil)
+        online=true;plugin.state.excluded[plugin.book_key]=true
+        plugin:onResume();step();equal(job,nil)
+        plugin.state.excluded[plugin.book_key]=nil;plugin.state.maps[plugin.book_key]=nil
+        plugin:onNetworkConnected();step();equal(job,nil)
+    end)
+    test("stale responses and prompts cannot navigate after movement, remapping or close",function()
+        local events=positionFixture()
+        local before=#shown
+        plugin:togglePosition();step()
+        plugin.ui.paging.current_page=12;finishRequest();equal(#shown,before)
+        plugin:onResume();step();finishRequest()
+        plugin.state.maps[plugin.book_key]=38
+        shown[#shown].ok_callback();equal(#events,0)
+        plugin.state.maps[plugin.book_key]=37
+        plugin:onNetworkConnected();step();plugin:onCloseDocument();finishRequest()
+        equal(#shown,before+1);equal(#events,0)
+    end)
+    test("position prompts require durable jump storage before navigation",function()
+        local events=positionFixture()
+        plugin:togglePosition();step();finishRequest()
+        save_error=true;shown[#shown].ok_callback();save_error=false
+        equal(#events,0);equal(#plugin.state.jumps[plugin.book_key],0)
+        plugin:onResume();step();finishRequest()
+        plugin:onSuspend();shown[#shown].ok_callback();equal(#events,0)
+        plugin.state.pull_position=false
+        plugin:onResume()
+    end)
+    test("a Readwise check runs before automatic uploads and holds them for the answer",function()
+        positionFixture()
+        plugin.state.enabled=true
+        plugin.state.pull_position=true
+        plugin.state.history_range="all";plugin.state.history_start=0
+        plugin:onResume();step();finishRequest()
+        assert(plugin.position_check and plugin.position_check.dialog)
+        step();equal(job,nil)
+        shown[#shown].cancel_callback()
+        equal(plugin.position_check,nil)
+        step();step()
+        plugin:stopSync()
+    end)
+    test("missing progress, unchanged pages and failed reads never navigate",function()
+        local events=positionFixture()
+        local before=#shown
+        plugin:togglePosition()
+        for _,value in ipairs{false,.01,.99,.11,"0.4"} do
+            request_handler=function() return {results={{id=37,progress=value}}} end
+            plugin:onResume();step();finishRequest()
+            equal(plugin.position_check,nil)
+        end
+        request_handler=function() return nil,"offline" end
+        plugin:onResume();step();finishRequest()
+        equal(plugin.position_check,nil);equal(#shown,before);equal(#events,0)
+    end)
+    test("native destination time corrects a jump crossing a clock tick",function()
+        positionFixture()
+        plugin:togglePosition();step();finishRequest()
+        plugin.ui.handleEvent=function()
+            plugin.ui.statistics={curr_page=70,page_stat={[70]={{now+1,0}}}}
+        end
+        shown[#shown].ok_callback()
+        equal(durable.jumps[plugin.book_key][1],now+1)
+        plugin.ui.statistics=nil
+    end)
+    test("opening a linked paginated EPUB checks the right ID and rounds page ends",function()
+        local events=positionFixture()
+        plugin.state.pull_position=true
+        plugin.book_key=nil
+        plugin.ui.doc_settings={readSetting=function(_,_,default) return default end}
+        plugin.ui.statistics={doc_md5="resume-test",data={title="Fixture",authors="Author"}}
+        local key=plugin:currentBook()
+        plugin.state.maps[key]=37
+        plugin.ui.rolling=plugin.ui.paging;plugin.ui.paging=nil
+        plugin.ui.rolling.getLastPercent=function() return .1 end
+        plugin.ui.view={view_mode="page"}
+        plugin.ui.document.info={number_of_pages=300}
+        request_handler=function() return {results={{id=37,progress=.6667}}} end
+        plugin:onReaderReady()
+        scheduled[#scheduled]();step();finishRequest()
+        shown[#shown].ok_callback()
+        equal(events[1].name,"GotoPage");equal(events[1].target,200)
+        equal(durable.jumps[key][1],now)
+        plugin.ui.statistics=nil
     end)
     test("a recovered settings backup cannot turn public posting back on",function()
         values.sync={enabled=false,public_feed_after=now}

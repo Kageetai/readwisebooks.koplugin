@@ -72,6 +72,18 @@ return function(test, equal)
         local state={enabled=false,maps={a=8,b=8},manifests={manifest}}
         return fixture(rows,options,state)
     end
+    test("the latest locally uploaded session suppresses an echoed Readwise position",function()
+        local rows={row(1,1000),row(2,1020)}
+        rows[2].page=75
+        local state={enabled=true,maps={a=8},pull_position=true,jumps={a={1020}}}
+        local _,run,created,_,saved=fixture(rows,{},state)
+        run()
+        equal(#created,2)
+        equal(created[1].percent_at_end,.01)
+        equal(created[2].percent_at_start,.74)
+        equal(saved().positions.a.id,8)
+        equal(saved().positions.a.seen,.75)
+    end)
     test("new uploads report the detected model and leave timezone to the Readwise profile",function()
         local _,drain,created=fixture({row(1)},{model="Kobo_test"})
         drain();equal(#created,1)

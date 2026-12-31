@@ -22,6 +22,7 @@ their original attribution for reconciliation and approved retries.
 | --- | --- |
 | Personal token, read-only connection test | `Authorization: Token`; `GET /books?limit=1` |
 | Find existing books | `GET /books`: ISBN filters; page through title/author metadata locally |
+| Opt-in resume for the open book | `GET /books?ids=<linked ID>` reads nullable `progress` (0–1) before session uploads |
 | Create missing books | `POST /books`: ISBN or title/author; returns book IDs |
 | Reading/finished shelf and dates | `PATCH /books`: status, start/finish timestamps; omitted fields stay unchanged |
 | Historical and new ebook spans | `POST /sessions`: timestamps, paused seconds, fractions, optional timezone/device |

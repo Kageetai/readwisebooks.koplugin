@@ -95,6 +95,25 @@ To bind manual sync to a gesture, choose **Readwise Books: Sync now** under
 Manual sync works with Automatic uploads off. Enable **Automatic uploads** if you
 want future uploads triggered by KOReader activity.
 
+## Resume from Readwise Books
+
+Turn on **Readwise Books > Check Readwise reading position** to compare the
+open book with its linked Readwise book. This is off by default. It works
+with Automatic uploads off and uses an existing connection on open, wake,
+reconnect, or **Sync now**. Sync once to link a new book first. Excluded
+books are skipped.
+
+Choose **Go** to move forward or backward, or **Stay here** to dismiss that
+position. Readwise reports a percentage, so different editions and layouts
+can land a few pages apart. The plugin skips differences under two percentage
+points, positions within the first or last 1%, and repeat offers for the
+same position. Readwise can show an older position when local reading is
+pending. Check both percentages before jumping.
+
+Accepted jumps split the reading history at the time of navigation. The
+pages skipped between sessions contribute no reading progress. Saved jump
+times still apply to pending history after you turn position checks off.
+
 ## Upload the current EPUB
 
 With an EPUB open, choose **Readwise Books > Upload current EPUB** to send the
@@ -240,7 +259,7 @@ response cap. A 20-second worker deadline bounds stalls outside those budgets,
 including DNS. Each step makes at most one background network request; steps
 yield and observe endpoint rate limits. Disable KOReader's HTTP proxy.
 
-There is no highlight or note export, library deletion, or position pull.
+There is no highlight or note export or library deletion.
 The Books API is experimental. Displayed progress effects need live validation.
 Backward movements use separate sessions; the plugin does not send decreasing
 fractions within an individual session.
@@ -262,6 +281,10 @@ Use Sync history to choose dates and Exclude books to skip titles.
 - Turn Automatic uploads off, restart, read more, and run Sync now. Reading must
   upload once, report the result, and leave Automatic uploads off.
 - Test suspend/resume and reconnect while reading.
+- With position checks on, open a linked book at a different percentage.
+  Decline once and wake the reader. Change the remote position, accept the
+  next prompt, then read another page. Verify that the uploaded sessions
+  end before the jump and restart at the destination.
 - Mark a book finished with Automatic uploads off, close it, then run Sync now
   and verify the original completion date.
 - Test Start reread separately from merely opening a completed book.

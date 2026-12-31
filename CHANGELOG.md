@@ -1,5 +1,13 @@
 # Changelog
 
+## Changes in 0.2.27
+
+- Enable **Readwise Books > Check Readwise reading position** to compare the
+  open book with its linked Readwise Books position. This is off by default
+  and works with automatic uploads off.
+- Choose **Go** or **Stay here** when the positions differ. Accepted jumps
+  split reading sessions so skipped pages add no reading progress.
+
 ## Changes in 0.2.26
 
 - Show estimated pending session counts for each sync history range.
